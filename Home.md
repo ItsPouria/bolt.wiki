@@ -4,3 +4,6 @@ Welcome to the bolt wiki!
 
 ### Getting Started
 - [Overview & Setup](Overview-and-Setup)
+
+### Core Architecture & Physics
+- [Coordinate Systems, Affine Transforms & Hierarchies](Coordinate-Systems-and-Hierarchies)
