@@ -1,19 +1,19 @@
-# Wrapper & Plugin — `world.rs`, `plugin.rs`, `gravity.rs`
+# Wrapper & Plugin: `world.rs`, `plugin.rs`, `gravity.rs`
 
 Three files wire Bolt into Bevy: the `PhysicsWorld` **resource** (a thin wrapper around core), the `BoltPlugin` (schedule wiring), and the `Gravity` resource. This page walks each in order.
 
 ---
 
-## Part 1: `world.rs` — the `PhysicsWorld` Resource
+## Part 1: the `PhysicsWorld` Resource (`world.rs`)
 
 ```rust
 #[derive(Resource)]
 pub struct PhysicsWorld(pub(crate) CorePhysicsWorld);
 ```
 
-`#[derive(Resource)]` is what lets Bevy store this type in its world and hand it to systems as `Res<PhysicsWorld>` / `ResMut<PhysicsWorld>`. A resource is process-global ECS storage — exactly right for "the one physics simulation." The inner field is `pub(crate)`: outside code must go through the delegating methods, which is what keeps the [translate-and-delegate](Architecture) boundary intact. (`Resource` requires `Send + Sync` — which core's `PhysicsWorld` provides via its reviewed `unsafe impl`s, see [the world page](bolt-core-World).)
+`#[derive(Resource)]` is what lets Bevy store this type in its world and hand it to systems as `Res<PhysicsWorld>` / `ResMut<PhysicsWorld>`. A resource is process-global ECS storage: exactly right for "the one physics simulation." The inner field is `pub(crate)`: outside code must go through the delegating methods, which is what keeps the [translate-and-delegate](Architecture) boundary intact. (`Resource` requires `Send + Sync`, which core's `PhysicsWorld` provides via its reviewed `unsafe impl`s; see [the world page](bolt-core-World).)
 
-### The config conversion — and the missing field
+### The config conversion, and the missing field
 
 ```rust
 impl From<&PhysicsConfig> for WorldConfig {
@@ -29,7 +29,7 @@ impl From<&PhysicsConfig> for WorldConfig {
 }
 ```
 
-`PhysicsConfig` is the Bevy-facing mirror of core's [`WorldConfig`](bolt-core-World) — with **one extra field**:
+`PhysicsConfig` is the Bevy-facing mirror of core's [`WorldConfig`](bolt-core-World), but with **one extra field**:
 
 ```rust
 /// Number of collision sub-steps per physics update (default: 1).
@@ -38,14 +38,14 @@ pub collision_steps: u32,
 
 `WorldConfig` deliberately has no such field ([decision 7](Architecture)). Why the asymmetry? Look at the two types' jobs:
 
-- `WorldConfig` answers "**what is this world?**" — capacities, thread count, allocator size. These are fixed at construction; you can't change `max_bodies` of a running world.
-- `collision_steps` answers "**how do we advance *this tick*?**" — it's an argument to [`step()`](bolt-core-World), not a property of the world. The `step_physics` system reads it from `PhysicsConfig` fresh every tick and passes it into `world.step(delta_time, config.collision_steps as i32)`.
+- `WorldConfig` answers "**what is this world?**": capacities, thread count, allocator size. These are fixed at construction; you can't change `max_bodies` of a running world.
+- `collision_steps` answers "**how do we advance *this tick*?**": it's an argument to [`step()`](bolt-core-World), not a property of the world. The `step_physics` system reads it from `PhysicsConfig` fresh every tick and passes it into `world.step(delta_time, config.collision_steps as i32)`.
 
-Putting it in `WorldConfig` would bake a per-tick policy into a startup-time struct — and would mean host apps that want different substep counts in different situations (e.g. fewer during a loading screen) can't. Mirroring it would have been easy; keeping it bevy-side is correct.
+Putting it in `WorldConfig` would bake a per-tick policy into a startup-time struct, and would mean host apps that want different substep counts in different situations (e.g. fewer during a loading screen) can't. Mirroring it would have been easy; keeping it bevy-side is correct.
 
-### `spawn_body` — the one method that translates
+### `spawn_body`: the one method that translates
 
-Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `get_transform`, `get/set_linear_velocity`, `get/set_angular_velocity`, `destroy_body` — each just calls `self.0.same_method(...)`). Only `spawn_body` does real work, because it's the only place Bevy data exists:
+Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `get_transform`, `get/set_linear_velocity`, `get/set_angular_velocity`, `destroy_body`; each just calls `self.0.same_method(...)`). Only `spawn_body` does real work, because it's the only place Bevy data exists:
 
 ```rust
 #[allow(clippy::too_many_arguments)]
@@ -62,7 +62,7 @@ pub fn spawn_body(
 ) -> Option<BodyHandle> {
 ```
 
-Inside: `RigidBody` → `BodyType` via match, `collider.to_spec(scale)` bakes the geometry, `entity.to_bits()` becomes the `user_data` payload (so anything Jolt reports back can be mapped to an entity), and the assembled [`BodySpawn`](bolt-core-World) is handed to core. On failure it logs a `bevy::log::error!` with the entity and returns `None` — core reports failure silently as `None`; the Bevy layer is where logging policy lives.
+Inside: `RigidBody` → `BodyType` via match, `collider.to_spec(scale)` bakes the geometry, `entity.to_bits()` becomes the `user_data` payload (so anything Jolt reports back can be mapped to an entity), and the assembled [`BodySpawn`](bolt-core-World) is handed to core. On failure it logs a `bevy::log::error!` with the entity and returns `None`: core reports failure silently as `None`, and the Bevy layer is where logging policy lives.
 
 One honest note from the source, preserved here because it's a real roadmap item:
 
@@ -70,7 +70,7 @@ One honest note from the source, preserved here because it's a real roadmap item
 
 Core got the parameter-object treatment ([decision 4](Architecture)); this wrapper signature is a known leftover from the pre-refactor API, kept deliberately so the refactor stayed shippable. Expect it to collapse into a bevy-side parameter object in a future pass.
 
-### `FromWorld` — construction with a config
+### `FromWorld`: construction with a config
 
 ```rust
 impl FromWorld for PhysicsWorld {
@@ -84,7 +84,7 @@ impl FromWorld for PhysicsWorld {
 }
 ```
 
-`FromWorld` is Bevy's trait for "construct me out of the ECS world" — it's what makes `app.init_resource::<PhysicsWorld>()` work when the resource needs other resources to build. The logic: if a `PhysicsConfig` is already inserted (e.g. you added it before the plugin, or `BoltPlugin` inserted its own), use it; otherwise default. This ordering dance is why the plugin inserts config *before* `init_resource::<PhysicsWorld>` — see below.
+`FromWorld` is Bevy's trait for "construct me out of the ECS world"; it's what makes `app.init_resource::<PhysicsWorld>()` work when the resource needs other resources to build. The logic: if a `PhysicsConfig` is already inserted (e.g. you added it before the plugin, or `BoltPlugin` inserted its own), use it; otherwise default. This ordering dance is why the plugin inserts config *before* `init_resource::<PhysicsWorld>` (see below).
 
 Also note the wrapper has **no** `physics_system()`-style escape hatch of its own beyond a passthrough:
 
@@ -96,11 +96,11 @@ pub fn physics_system(&self) -> &rolt::PhysicsSystem {
 }
 ```
 
-This is the *only* public surface in bolt-bevy where a `rolt` type appears — deliberately, as the documented escape hatch ([Architecture](Architecture)); everything else keeps Jolt types out of the public API.
+This is the *only* public surface in bolt-bevy where a `rolt` type appears, and it is deliberate: the documented escape hatch ([Architecture](Architecture)). Everything else keeps Jolt types out of the public API.
 
 ---
 
-## Part 2: `plugin.rs` — Schedule Wiring
+## Part 2: Schedule Wiring (`plugin.rs`)
 
 ```rust
 #[derive(Default, Debug)]
@@ -123,7 +123,7 @@ if !app.world().contains_resource::<PhysicsConfig>() {
 }
 ```
 
-The `if` matters: if *you* inserted a `PhysicsConfig` before adding the plugin (a supported pattern), yours wins. This respects the [FromWorld](#part-1-worldrs--the-physicsworld-resource) lookup order above.
+The `if` matters: if *you* inserted a `PhysicsConfig` before adding the plugin (a supported pattern), yours wins. This respects the [FromWorld](#part-1-the-physicsworld-resource-worldrs) lookup order above.
 
 **2. Create the resources.**
 
@@ -132,9 +132,9 @@ app.init_resource::<PhysicsWorld>();
 app.init_resource::<Gravity>();
 ```
 
-`init_resource` constructs via `FromWorld` — which is why config insertion had to happen first.
+`init_resource` constructs via `FromWorld`, which is why config insertion had to happen first.
 
-**3. Register reflected types** — `RigidBody`, `Collider`, `LinearVelocity`, `AngularVelocity`, `StaticMarker`, `PhysicsConfig`, `Gravity`. This is the runtime half of the `#[reflect(Component)]` / `#[reflect(Resource)]` attributes on those types ([why reflection matters](bolt-bevy-Components)). Notably absent: `JoltBody` and `ContinuousCollision` — the former wraps a core handle (no reflection impl), the latter is opt-in-only and doesn't need scene serialization support yet.
+**3. Register reflected types**: `RigidBody`, `Collider`, `LinearVelocity`, `AngularVelocity`, `StaticMarker`, `PhysicsConfig`, `Gravity`. This is the runtime half of the `#[reflect(Component)]` / `#[reflect(Resource)]` attributes on those types ([why reflection matters](bolt-bevy-Components)). Notably absent: `JoltBody` and `ContinuousCollision`; the former wraps a core handle (no reflection impl), and the latter is opt-in-only and doesn't need scene serialization support yet.
 
 **4. Chain the pipeline.**
 
@@ -152,7 +152,7 @@ app.configure_sets(
 );
 ```
 
-`.chain()` puts the five [`PhysicsSet`](bolt-bevy-Systems) stages in strict order inside Bevy's `FixedUpdate` schedule — the fixed-timestep schedule that runs 0..N times per frame depending on elapsed time (see [Physics Concepts](Physics-Concepts) for why physics must run on a fixed clock). The full pipeline with its systems is diagrammed in [Systems](bolt-bevy-Systems).
+`.chain()` puts the five [`PhysicsSet`](bolt-bevy-Systems) stages in strict order inside Bevy's `FixedUpdate` schedule, the fixed-timestep schedule that runs 0..N times per frame depending on elapsed time (see [Physics Concepts](Physics-Concepts) for why physics must run on a fixed clock). The full pipeline with its systems is diagrammed in [Systems](bolt-bevy-Systems).
 
 **5. Schedule the systems and observers.**
 
@@ -166,7 +166,7 @@ app.add_systems(
 );
 ```
 
-`ApplyDeferred` is Bevy's command-flush barrier: it forces all queued `Commands` (like the `JoltBody` insertions from `spawn_physics_bodies`) to be applied *right there*, mid-schedule. Without it, inserted `JoltBody` components wouldn't be visible to `apply_velocities` and friends until Bevy's next automatic sync point — meaning a freshly spawned entity's initial velocity would be skipped for a tick. The comment says it: "Flush spawn commands immediately so JoltBody is queryable in the same tick."
+`ApplyDeferred` is Bevy's command-flush barrier: it forces all queued `Commands` (like the `JoltBody` insertions from `spawn_physics_bodies`) to be applied *right there*, mid-schedule. Without it, inserted `JoltBody` components wouldn't be visible to `apply_velocities` and friends until Bevy's next automatic sync point, meaning a freshly spawned entity's initial velocity would be skipped for a tick. The comment says it: "Flush spawn commands immediately so JoltBody is queryable in the same tick."
 
 Then the systems slot into their sets (full treatment in [Systems](bolt-bevy-Systems)):
 
@@ -191,7 +191,7 @@ app.add_observer(crate::systems::remove_jolt_body_on_collider_removal);
 
 ---
 
-## Part 3: `gravity.rs` — the Global Pull
+## Part 3: the Global Pull (`gravity.rs`)
 
 ```rust
 #[derive(Resource, Debug, Clone, Deref, DerefMut, Reflect)]
@@ -214,15 +214,15 @@ pub fn apply_gravity(mut world: ResMut<PhysicsWorld>, gravity: Res<Gravity>) {
 
 Small file, two ideas worth calling out:
 
-- **`Gravity` is a `Deref` newtype resource**, so `ResMut<Gravity>` can be used almost like a `Vec3` — `**gravity` or `gravity.y` both work. Default: Earth gravity, −9.81 m/s² on Y. Override it by inserting your own `Gravity` resource (e.g. top-down game: `Gravity(Vec3::ZERO)` plus your own forces).
-- **`is_changed()` is Bevy's change detection on resources**: the FFI call into Jolt runs only on the tick after something actually modified `Gravity`, not all 60 ticks per second. This is the same [change-detection pattern](Glossary) the systems use with `Changed<…>` query filters — cheap when nothing happens, and the reason the sync pipeline costs almost nothing while your game is idle.
+- **`Gravity` is a `Deref` newtype resource**, so `ResMut<Gravity>` can be used almost like a `Vec3`: `**gravity` or `gravity.y` both work. Default: Earth gravity, −9.81 m/s² on Y. Override it by inserting your own `Gravity` resource (e.g. top-down game: `Gravity(Vec3::ZERO)` plus your own forces).
+- **`is_changed()` is Bevy's change detection on resources**: the FFI call into Jolt runs only on the tick after something actually modified `Gravity`, not all 60 ticks per second. This is the same [change-detection pattern](Glossary) the systems use with `Changed<…>` query filters. It is cheap when nothing happens, which is why the sync pipeline costs almost nothing while your game is idle.
 
-`apply_gravity` sits in `PhysicsSet::ApplyGravity`, i.e. *after* velocity application and *before* `Step` — so a gravity change lands in Jolt before the next simulation advance.
+`apply_gravity` sits in `PhysicsSet::ApplyGravity`, i.e. *after* velocity application and *before* `Step`, so a gravity change lands in Jolt before the next simulation advance.
 
 ---
 
 ## Where to next
 
-- [Systems](bolt-bevy-Systems) — what each scheduled system actually does, tick by tick.
-- [The Physics World](bolt-core-World) — the machinery all of this delegates to.
-- [Components](bolt-bevy-Components) — the data flowing through this pipeline.
+- [Systems](bolt-bevy-Systems): what each scheduled system actually does, tick by tick.
+- [The Physics World](bolt-core-World): the machinery all of this delegates to.
+- [Components](bolt-bevy-Components): the data flowing through this pipeline.
