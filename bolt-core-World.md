@@ -23,7 +23,8 @@ Every Jolt body has an ID. It is not a plain number; it is **two numbers packed 
 ```mermaid
 packet-beta
     0: "index (23 bits)"
-    23: "sequence number (8 bits)"
+    23: "sequence (8 bits)"
+    31: "unused (1 bit)"
 ```
 
 Reading a raw ID with `raw & BODY_INDEX_MASK` keeps the index bits and discards the rest; the sequence bits ride along in the ID untouched, which is what lets stale handles be detected.
