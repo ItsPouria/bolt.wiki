@@ -1,4 +1,4 @@
-# The Physics World — `bolt-core/src/world.rs`
+# The Physics World - `bolt-core/src/world.rs`
 
 This page walks [`bolt-core/src/world.rs`](https://github.com/ItsPouria/bolt/blob/main/bolt-core/src/world.rs) top to bottom. It is the heart of Bolt: the `PhysicsWorld` type owns the actual C++ Jolt simulation, and everything else in the project is either its plumbing or its Bevy face. By the end you should be able to add a method to it yourself.
 
@@ -18,7 +18,7 @@ pub const INVALID_BODY_ID: u32 = 0xffff_ffff;
 const BODY_INDEX_MASK: u32 = 0x007f_ffff;
 ```
 
-Every Jolt body has an ID. It is not a plain number — it is **two numbers packed into 32 bits**:
+Every Jolt body has an ID. It is not a plain number, it is **two numbers packed into 32 bits**:
 
 ```
  Jolt BodyID (32 bits)
@@ -31,14 +31,14 @@ Every Jolt body has an ID. It is not a plain number — it is **two numbers pack
         ◀── BODY_INDEX_MASK = 0x007f_ffff covers only this side
 ```
 
-- The **index** (low 23 bits) addresses a slot in `PhysicsWorld`'s bookkeeping tables. 23 bits means at most 8,388,607 bodies — a limit Jolt itself enforces.
-- The **sequence number**, usually called a **generation counter**, is bumped every time a slot is freed and reused. Two handles can point at the *same index* while referring to *different bodies* — the generation is what tells them apart.
+- The **index** (low 23 bits) addresses a slot in `PhysicsWorld`'s bookkeeping tables. 23 bits means at most 8,388,607 bodies, a limit Jolt itself enforces.
+- The **sequence number**, usually called a **generation counter**, is bumped every time a slot is freed and reused. Two handles can point at the *same index* while referring to *different bodies* - the generation is what tells them apart.
 
 A handle is valid only if index *and* generation both match what the world has on record. This one packing scheme powers the whole validation strategy described in [§6](#6-is_valid-and-the-slot-table).
 
 ---
 
-## 2. `WorldConfig` — Construction Parameters
+## 2. `WorldConfig` - Construction Parameters
 
 ```rust
 #[derive(Clone, Debug)]
@@ -51,7 +51,7 @@ pub struct WorldConfig {
 }
 ```
 
-Plain data, no engine types — engine integrations convert their own config into this at world creation (see [Wrapper & Plugin](bolt-bevy-Wrapper-and-Plugin)). The defaults are:
+Plain data, no engine types - engine integrations convert their own config into this at world creation (see [Wrapper & Plugin](bolt-bevy-Wrapper-and-Plugin)). The defaults are:
 
 ```rust
 max_bodies: 10240,
@@ -63,14 +63,14 @@ temp_allocator_size_mb: 10,
 
 What each field does:
 
-- **`max_bodies`** sizes Jolt's internal body storage. It is a hard cap, *not* a preallocation of that magnitude — you can set it high without paying the memory up front. It also sizes Bolt's slot tables ([§6](#6-is_valid-and-the-slot-table)), which *are* preallocated (~40 KB for the ID table at the default; the parallel `user_data` table adds ~80 KB).
+- **`max_bodies`** sizes Jolt's internal body storage. It is a hard cap, *not* a preallocation of that magnitude - you can set it high without paying the memory up front. It also sizes Bolt's slot tables ([§6](#6-is_valid-and-the-slot-table)), which *are* preallocated (~40 KB for the ID table at the default; the parallel `user_data` table adds ~80 KB).
 - **`max_body_pairs`** / **`max_contact_constraints`** cap how many potentially-colliding pairs and contact constraints Jolt will process/solve in a single step. Exceeding them doesn't crash the sim; Jolt ignores the overflow (bodies just fail to collide/constrain that step).
 - **`num_threads: -1`** asks Jolt's job system for one worker thread per logical core. Any positive number pins the count.
 - **`temp_allocator_size_mb`** sizes the scratch allocator Jolt consumes during each `update`. The docs' rule of thumb: roughly 10 MB per few hundred active bodies.
 
 ---
 
-## 3. `BodyType` and `BodySpawn` — the Spawn Vocabulary
+## 3. `BodyType` and `BodySpawn` - the Spawn Vocabulary
 
 `BodyType` is the engine-agnostic twin of bolt-bevy's `RigidBody` component:
 
@@ -100,32 +100,32 @@ pub struct BodySpawn {
 }
 ```
 
-**Design decision:** this struct exists instead of a 9-argument `spawn_body(position, rotation, shape, …)` function. A **parameter object** — a struct that bundles a function's arguments — has three advantages here:
+**Design decision:** this struct exists instead of a 9-argument `spawn_body(position, rotation, shape, ...)` function. A **parameter object** a struct that bundles a function's arguments, has three advantages here:
 
 - Named fields can't be silently swapped. With nine loose parameters, accidentally passing `angular_velocity` where `linear_velocity` belongs compiles fine and simulates wrong for weeks.
-- Geometry arrives **fully baked**: the doc comment requires "geometry fully baked (entity scale applied by the caller)" and "expressed in world space." `bolt-core` never sees a transform or a scale — whoever builds the `BodySpawn` has already multiplied everything out (bolt-bevy does this in [`Collider::to_spec`](bolt-bevy-Components)).
+- Geometry arrives **fully baked**: the doc comment requires "geometry fully baked (entity scale applied by the caller)" and "expressed in world space." `bolt-core` never sees a transform or a scale; whoever builds the `BodySpawn` has already multiplied everything out (bolt-bevy does this in [`Collider::to_spec`](bolt-bevy-Components)).
 - Adding a field later (say, friction override) doesn't change any call site that uses struct-update syntax.
 
 **`user_data` deserves special mention.** Jolt identifies bodies by internal IDs; game code thinks in entities. This field is an opaque 64-bit payload stored inside Jolt and retrievable from queries. Bolt-bevy stores `entity.to_bits()` in it, so anything that comes back out of the physics engine can be mapped back to a Bevy entity.
 
 ---
 
-## 4. `BodyHandle` — the Unforgeable Address
+## 4. `BodyHandle` - the Unforgeable Address
 
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BodyHandle(BodyId);
 ```
 
-That's the entire type. The tuple field is *private* (no `pub`), which makes this an instance of the **newtype pattern** used to create an **opaque type**: from outside the crate, `BodyHandle` is a thing you can copy, store, compare, and hash — but never construct. There is no `BodyHandle::new`, no public field, no `From<u32>`. The only source of a real handle is `spawn_body`.
+That's the entire type. The tuple field is *private* (no `pub`), which makes this an instance of the **newtype pattern** used to create an **opaque type**: from outside the crate, `BodyHandle` is a thing you can copy, store, compare, and hash - but never construct. There is no `BodyHandle::new`, no public field, no `From<u32>`. The only source of a real handle is `spawn_body`.
 
-**Design decision:** before 0.2.0, the public API passed raw `rolt::BodyId` values. That meant any `u32`-shaped guess could be handed to the world, and the world would obey. The spec (issue #2, §2.1) called this a soundness hole: forging an ID isn't just a wrong answer, it can address a body the caller has no business touching. The newtype closes the hole *at the type level* — forging is now unrepresentable in external code, and the in-crate tests that need to forge handles for white-box testing do so via the private field, which is invisible to outside crates.
+**Design decision:** before 0.2.0, the public API passed raw `rolt::BodyId` values. That meant any `u32`-shaped guess could be handed to the world, and the world would obey. The spec (issue #2, §2.1) called this a soundness hole: forging an ID isn't just a wrong answer, it can address a body the caller has no business touching. The newtype closes the hole *at the type level* - forging is now unrepresentable in external code, and the in-crate tests that need to forge handles for white-box testing do so via the private field, which is invisible to outside crates.
 
 One honest caveat, from the type's doc comment:
 
 > Handles are scoped to the world that minted them: presenting a handle to a different world is not memory-unsafe (validation still runs), but it may silently operate on whatever body occupies the same slot there.
 
-Cross-world use is therefore *safe but possibly wrong* — and there is a [contract test](Testing-Strategy) pinning exactly that behavior.
+Cross-world use is therefore *safe but possibly wrong* - and there is a [contract test](Testing-Strategy) pinning exactly that behavior.
 
 ---
 
@@ -196,17 +196,17 @@ Cost: one branch, one mask, one bounds check, one 32-bit compare on contiguous m
 
 ### The defensive `INVALID` check
 
-The explicit `raw == INVALID_BODY_ID` test looks redundant — its index (8,388,607) sits far beyond any sane `max_bodies`, so the bounds check alone would reject it. The doc comment explains why it stays:
+The explicit `raw == INVALID_BODY_ID` test looks redundant, its index (8,388,607) sits far beyond any sane `max_bodies`, so the bounds check alone would reject it. The doc comment explains why it stays:
 
-> But if a world were ever configured with more slots than Jolt's own `cMaxBodyIndex`, that slot could exist and hold a matching value — validating the invalid ID. Defensive completeness costs one compare.
+> But if a world were ever configured with more slots than Jolt's own `cMaxBodyIndex`, that slot could exist and hold a matching value therefore validating the invalid ID. Defensive completeness costs one compare.
 
-In other words: the check is only "dead" under current configuration assumptions. If someone sets `max_bodies` larger than Jolt's index limit, slot 8,388,607 would exist, `slots[8_388_607]` could hold `0xFFFF_FFFF` (the free marker), and — without the early return — the invalid sentinel would validate as a real body. One compare makes the function correct under *all* configurations, not just sane ones.
+In other words: the check is only "dead" under current configuration assumptions. If someone sets `max_bodies` larger than Jolt's index limit, slot 8,388,607 would exist, `slots[8_388_607]` could hold `0xFFFF_FFFF` (the free marker), and, without the early return, the invalid sentinel would validate as a real body. One compare makes the function correct under *all* configurations, not just sane ones.
 
 Every public method that touches a body calls `is_valid` first. That is why a stale handle (destroyed body, recycled slot, old generation) fails everywhere: the stored serial no longer matches.
 
 ---
 
-## 7. `new` — Construction
+## 7. `new` - Construction
 
 ```rust
 pub fn new(config: WorldConfig) -> Self {
