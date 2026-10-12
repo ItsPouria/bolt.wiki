@@ -1,0 +1,578 @@
+# The Physics World — `bolt-core/src/world.rs`
+
+This page walks [`bolt-core/src/world.rs`](https://github.com/ItsPouria/bolt/blob/main/bolt-core/src/world.rs) top to bottom. It is the heart of Bolt: the `PhysicsWorld` type owns the actual C++ Jolt simulation, and everything else in the project is either its plumbing or its Bevy face. By the end you should be able to add a method to it yourself.
+
+All quotes below are real code from the file, in file order.
+
+---
+
+## 1. Two Constants You Must Understand First
+
+```rust
+/// Constant representing an invalid or unallocated Jolt body ID (0xFFFFFFFF).
+pub const INVALID_BODY_ID: u32 = 0xffff_ffff;
+
+/// Jolt packs a body ID as a 23-bit index plus an 8-bit sequence number
+/// (`BodyID.h`: `cMaxBodyIndex = 0x7fffff`, shift 23). The index addresses
+/// the slot tables; the sequence detects stale handles.
+const BODY_INDEX_MASK: u32 = 0x007f_ffff;
+```
+
+Every Jolt body has an ID. It is not a plain number — it is **two numbers packed into 32 bits**:
+
+```
+ Jolt BodyID (32 bits)
+┌─────────────────────────┬───────────┐
+│   sequence number (8b)  │ index (23b)│
+└─────────────────────────┴───────────┘
+  bits 23..=31                bits 0..=22
+  "which generation of       "which slot in
+   this slot is live?"        the table?"
+        ◀── BODY_INDEX_MASK = 0x007f_ffff covers only this side
+```
+
+- The **index** (low 23 bits) addresses a slot in `PhysicsWorld`'s bookkeeping tables. 23 bits means at most 8,388,607 bodies — a limit Jolt itself enforces.
+- The **sequence number**, usually called a **generation counter**, is bumped every time a slot is freed and reused. Two handles can point at the *same index* while referring to *different bodies* — the generation is what tells them apart.
+
+A handle is valid only if index *and* generation both match what the world has on record. This one packing scheme powers the whole validation strategy described in [§6](#6-is_valid-and-the-slot-table).
+
+---
+
+## 2. `WorldConfig` — Construction Parameters
+
+```rust
+#[derive(Clone, Debug)]
+pub struct WorldConfig {
+    pub max_bodies: u32,
+    pub max_body_pairs: u32,
+    pub max_contact_constraints: u32,
+    pub num_threads: i32,
+    pub temp_allocator_size_mb: u32,
+}
+```
+
+Plain data, no engine types — engine integrations convert their own config into this at world creation (see [Wrapper & Plugin](bolt-bevy-Wrapper-and-Plugin)). The defaults are:
+
+```rust
+max_bodies: 10240,
+max_body_pairs: 65536,
+max_contact_constraints: 10240,
+num_threads: -1,
+temp_allocator_size_mb: 10,
+```
+
+What each field does:
+
+- **`max_bodies`** sizes Jolt's internal body storage. It is a hard cap, *not* a preallocation of that magnitude — you can set it high without paying the memory up front. It also sizes Bolt's slot tables ([§6](#6-is_valid-and-the-slot-table)), which *are* preallocated (~40 KB at the default).
+- **`max_body_pairs`** / **`max_contact_constraints`** cap how many potentially-colliding pairs and contact constraints Jolt will process/solve in a single step. Exceeding them doesn't crash the sim; Jolt ignores the overflow (bodies just fail to collide/constrain that step).
+- **`num_threads: -1`** asks Jolt's job system for one worker thread per logical core. Any positive number pins the count.
+- **`temp_allocator_size_mb`** sizes the scratch allocator Jolt consumes during each `update`. The docs' rule of thumb: roughly 10 MB per few hundred active bodies.
+
+---
+
+## 3. `BodyType` and `BodySpawn` — the Spawn Vocabulary
+
+`BodyType` is the engine-agnostic twin of bolt-bevy's `RigidBody` component:
+
+```rust
+pub enum BodyType {
+    Dynamic,    // affected by forces, gravity, collisions
+    Static,     // never moves, infinite mass (terrain, floors)
+    Kinematic,  // immune to forces, moved by code, can push dynamics
+}
+```
+
+(What these mean *physically* is covered in [Physics Concepts](Physics-Concepts); here we care about the plumbing.)
+
+`BodySpawn` is everything needed to create one body, gathered into a single struct:
+
+```rust
+#[derive(Clone, Debug)]
+pub struct BodySpawn {
+    pub shape: ShapeSpec,
+    pub body_type: BodyType,
+    pub position: Vec3,
+    pub rotation: Quat,
+    pub linear_velocity: Vec3,
+    pub angular_velocity: Vec3,
+    pub user_data: u64,
+    pub use_ccd: bool,
+}
+```
+
+**Design decision:** this struct exists instead of a 9-argument `spawn_body(position, rotation, shape, …)` function. A **parameter object** — a struct that bundles a function's arguments — has three advantages here:
+
+- Named fields can't be silently swapped. With nine loose parameters, accidentally passing `angular_velocity` where `linear_velocity` belongs compiles fine andsimulates wrong for weeks.
+- Geometry arrives **fully baked**: the doc comment requires "geometry fully baked (entity scale applied by the caller)" and "expressed in world space." `bolt-core` never sees a transform or a scale — whoever builds the `BodySpawn` has already multiplied everything out (bolt-bevy does this in [`Collider::to_spec`](bolt-bevy-Components)).
+- Adding a field later (say, friction override) doesn't change any call site that uses struct-update syntax.
+
+**`user_data` deserves special mention.** Jolt identifies bodies by internal IDs; game code thinks in entities. This field is an opaque 64-bit payload stored inside Jolt and retrievable from queries. Bolt-bevy stores `entity.to_bits()` in it, so anything that comes back out of the physics engine can be mapped back to a Bevy entity.
+
+---
+
+## 4. `BodyHandle` — the Unforgeable Address
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BodyHandle(BodyId);
+```
+
+That's the entire type. The tuple field is *private* (no `pub`), which makes this an instance of the **newtype pattern** used to create an **opaque type**: from outside the crate, `BodyHandle` is a thing you can copy, store, compare, and hash — but never construct. There is no `BodyHandle::new`, no public field, no `From<u32>`. The only source of a real handle is `spawn_body`.
+
+**Design decision:** before 0.2.0, the public API passed raw `rolt::BodyId` values. That meant any `u32`-shaped guess could be handed to the world, and the world would obey. The spec (issue #2, §2.1) called this a soundness hole: forging an ID isn't just a wrong answer, it can address a body the caller has no business touching. The newtype closes the hole *at the type level* — forging is now unrepresentable in external code, and the in-crate tests that need to forge handles for white-box testing do so via the private field, which is invisible to outside crates.
+
+One honest caveat, from the type's doc comment:
+
+> Handles are scoped to the world that minted them: presenting a handle to a different world is not memory-unsafe (validation still runs), but it may silently operate on whatever body occupies the same slot there.
+
+Cross-world use is therefore *safe but possibly wrong* — and there is a [contract test](Testing-Strategy) pinning exactly that behavior.
+
+---
+
+## 5. The `PhysicsWorld` Struct
+
+```rust
+pub struct PhysicsWorld {
+    physics_system: ManuallyDrop<PhysicsSystem>,
+    temp_allocator: NonNull<JPC_TempAllocatorImpl>,
+    job_system: NonNull<JPC_JobSystemThreadPool>,
+    slots: Vec<u32>,
+    user_data: Vec<u64>,
+}
+```
+
+Five fields, three of which need real explanation because they are `unsafe`-adjacent Rust:
+
+### `ManuallyDrop<PhysicsSystem>`
+
+[`ManuallyDrop`](Glossary) is a wrapper that stops Rust from automatically running a value's destructor when it goes out of scope, leaving *you* responsible for dropping it at a precise moment. Why would we disable the language's own cleanup? Because **destructor order is load-bearing here**. Rust normally drops struct fields in declaration order — but the correct teardown order is:
+
+1. destroy all bodies → 2. drop `physics_system` → 3. delete `job_system` → 4. delete `temp_allocator`
+
+Jolt's C++ `PhysicsSystem` internally references the job system and temp allocator *during its own shutdown*. If Rust's implicit field drop ran first on some field, or ran the physics system *after* its allocator was deleted, shutdown would call into freed C++ memory — undefined behavior, potentially far from the actual bug. So the struct opts the biggest field out of implicit dropping and [`Drop::drop`](#10-drop-teardown-ordering) runs the sequence explicitly.
+
+### `NonNull<...>` pointers
+
+[`NonNull`](Glossary) is a raw pointer with two upgrades: it is guaranteed non-null, and it is covariant-ish and opt-in Send/Sync-friendly in a way plain `*mut` is not. The two C++ allocations (allocator, job system) are *owned* by the `PhysicsWorld` but held as pointers rather than Rust types because they are pure FFI handles — opaque C++ objects with no Rust drop glue. `NonNull` documents "this is never null" in the type: construction goes through `NonNull::new(ptr).expect("…")`, so a failed C++ allocation becomes a loud panic at creation, never a null dereference later.
+
+### `slots` and `user_data` — the slot tables
+
+```rust
+slots: Vec<u32>,      // body index → full raw BodyID (index + generation)
+user_data: Vec<u64>,  // body index → the user_data payload stored in Jolt
+```
+
+Both are allocated to `max_bodies` length at construction. A slot is free if `slots[i] == INVALID_BODY_ID`. See the next section for why this replaces a `HashMap`.
+
+---
+
+## 6. `is_valid` and the Slot Table
+
+**Design decision:** the original registry was a `HashMap<BodyId, …>`. Every API call hashed the body ID (SipHash — a cryptographic-strength hash, deliberately slow), probed a scattered table, and *still* couldn't tell a stale handle from a live one without extra bookkeeping. The replacement exploits the structure of the BodyID itself:
+
+> Dense slot table: body index → full raw `BodyID` (index + generation) … sized to `max_bodies` at construction (~40 KB at the default), so hot-path validation is a masked compare on contiguous memory instead of a hash lookup.
+
+Think of the slot table as a **hotel**:
+
+- Each *room number* (index) exists once and forever — the building has `max_bodies` rooms, always.
+- A guest (body) checks into a room; the front desk writes the guest's full *serial number* (the complete raw BodyID: index **and** generation) in that room's ledger entry. Empty rooms read `INVALID_BODY_ID`.
+- To check whether a key opens a room, you don't search the hotel — you go straight to the room the key claims, and compare serials. An old key from a previous guest has an old serial: rejected.
+
+The code, complete:
+
+```rust
+#[inline]
+fn is_valid(&self, handle: BodyHandle) -> bool {
+    let raw = handle.0.raw();
+    if raw == INVALID_BODY_ID {
+        return false;
+    }
+    let index = (raw & BODY_INDEX_MASK) as usize;
+    index < self.slots.len() && self.slots[index] == raw
+}
+```
+
+Cost: one branch, one mask, one bounds check, one 32-bit compare on contiguous memory. No hashing, ever.
+
+### The defensive `INVALID` check
+
+The explicit `raw == INVALID_BODY_ID` test looks redundant — its index (8,388,607) sits far beyond any sane `max_bodies`, so the bounds check alone would reject it. The doc comment explains why it stays:
+
+> But if a world were ever configured with more slots than Jolt's own `cMaxBodyIndex`, that slot could exist and hold a matching value — validating the invalid ID. Defensive completeness costs one compare.
+
+In other words: the check is only "dead" under current configuration assumptions. If someone sets `max_bodies` larger than Jolt's index limit, slot 8,388,607 would exist, `slots[8_388_607]` could hold `0xFFFF_FFFF` (the free marker), and — without the early return — the invalid sentinel would validate as a real body. One compare makes the function correct under *all* configurations, not just sane ones.
+
+Every public method that touches a body calls `is_valid` first. That is why a stale handle (destroyed body, recycled slot, old generation) fails everywhere: the stored serial no longer matches.
+
+---
+
+## 7. `new` — Construction
+
+```rust
+pub fn new(config: WorldConfig) -> Self {
+    crate::init::ensure_jolt_initialized();
+    let mut physics_system = PhysicsSystem::new();
+
+    physics_system.init(
+        config.max_bodies,
+        0, // num_body_mutexes (0 = default) calculated automatically by Jolt
+        config.max_body_pairs,
+        config.max_contact_constraints,
+        SimpleBroadPhaseLayer,
+        SimpleObjectVsBroadPhaseLayerFilter,
+        SimpleObjectLayerPairFilter,
+    );
+```
+
+Steps, in order:
+
+1. **Bootstrap Jolt once, globally** — `ensure_jolt_initialized()` (see [Shapes & Layers](bolt-core-Shapes-and-Layers)); idempotent, safe under concurrency.
+2. **Create and init the `PhysicsSystem`** with the config caps and the three layer traits from [`layers.rs`](bolt-core-Shapes-and-Layers).
+3. **Allocate the temp allocator**, with an overflow guard:
+
+   ```rust
+   let temp_allocator_bytes = config
+       .temp_allocator_size_mb
+       .checked_mul(1024 * 1024)
+       .expect("temp_allocator_size_mb in bytes overflows u32");
+
+   // SAFETY: 10MB is a valid size for the Jolt temp allocator.
+   let temp_allocator_ptr = unsafe { JPC_TempAllocatorImpl_new(temp_allocator_bytes) };
+   let temp_allocator = NonNull::new(temp_allocator_ptr)
+       .expect("Failed to allocate Jolt TempAllocator: Out of memory");
+   ```
+
+   `checked_mul` panics on overflow instead of silently wrapping (there's a unit test asserting that panic message). The `expect`s convert failed C++ allocations into clean panics *at construction*.
+4. **Start the job system's worker threads** (`JPC_JobSystemThreadPool_new3` with the config's thread count).
+5. **Allocate the slot tables**:
+
+   ```rust
+   slots: vec![INVALID_BODY_ID; config.max_bodies as usize],
+   user_data: vec![0; config.max_bodies as usize],
+   ```
+
+   Every room starts empty (`INVALID_BODY_ID`), every ledger entry zeroed.
+
+---
+
+## 8. The Escape Hatches: `physics_system` and `body_interface`
+
+```rust
+pub fn physics_system(&self) -> &PhysicsSystem {
+    &self.physics_system
+}
+```
+
+This returns a shared reference to the underlying Jolt system — the deliberate escape hatch for capabilities `bolt-core` does not yet wrap (narrow-phase queries, contact listeners, constraints). The doc comment sets the contract plainly:
+
+> Prefer the methods on `PhysicsWorld` where available: they validate body IDs against the slot table before touching Jolt state, while anything done through this reference is the caller's responsibility.
+
+Note the type: because it dereferences through [`ManuallyDrop`](Glossary), this is a normal `&PhysicsSystem` that borrows the world — it cannot outlive it, and it exposes no destructors. Through it you reach safe `rolt` APIs (e.g. the unit tests use `physics_system().body_interface().user_data(...)`).
+
+The private counterpart is:
+
+```rust
+/// # Safety
+/// The caller must ensure that the `PhysicsSystem` is still valid.
+unsafe fn body_interface(&self) -> *mut joltc_sys::JPC_BodyInterface {
+    // SAFETY: The raw pointer from `physics_system` is valid.
+    unsafe { joltc_sys::JPC_PhysicsSystem_GetBodyInterface(self.physics_system.raw()) }
+}
+```
+
+This is the raw C-level body interface used by every spawn/query/destroy method. It's private precisely because it is the *unvalidated* door; the public methods wrap it with slot-table checks. The `unsafe` block here is honest but thin: the safety condition ("system still valid") is discharged by the struct's own lifetime — the system is valid until `Drop` runs, and `body_interface` cannot be called after that.
+
+---
+
+## 9. `step` and `set_gravity`
+
+```rust
+pub fn step(&mut self, delta_time: f32, collision_steps: i32) {
+    if delta_time <= 0.0 || !delta_time.is_finite() {
+        return;
+    }
+
+    // SAFETY: physics_system, allocator, and job_system pointers are valid for the lifetime of PhysicsWorld.
+    unsafe {
+        self.physics_system.update(
+            delta_time,
+            collision_steps.max(1),
+            self.temp_allocator.as_ptr(),
+            self.job_system.as_ptr(),
+        );
+    }
+}
+```
+
+- **Silent no-op on garbage input**: zero, negative, or NaN delta times return without touching Jolt (unit-tested). A NaN would poison the simulation state for every subsequent step, so it's guarded at the door.
+- **`collision_steps.max(1)`**: Jolt requires at least one collision step; the clamp makes a caller's `0` mean "one" rather than an engine assert.
+- **What is a collision step?** The step is divided into substeps, each running the full [broadphase → narrowphase → solver](Physics-Concepts) cycle for a slice of `delta_time`. More substeps = more accurate stacking/fast-motion behavior at proportionally more CPU. In Bolt this knob lives per-tick with the host: bolt-bevy reads it from `PhysicsConfig.collision_steps` each tick ([Wrapper & Plugin](bolt-bevy-Wrapper-and-Plugin)); `bolt-core` just takes it as a parameter.
+
+`set_gravity` shows the FFI marshalling idiom used throughout:
+
+```rust
+pub fn set_gravity(&mut self, gravity: Vec3) {
+    // SAFETY: `physics_system.raw()` returns a valid pointer to the initialized
+    // JPC_PhysicsSystem. The JPC_Vec3 struct is correctly initialized with padding.
+    unsafe {
+        let gravity_vec = JPC_Vec3 {
+            x: gravity.x,
+            y: gravity.y,
+            z: gravity.z,
+            _w: 0.0,
+        };
+        JPC_PhysicsSystem_SetGravity(raw_physics_system, gravity_vec);
+    }
+}
+```
+
+glam's `Vec3` and Jolt's `JPC_Vec3` have the same three leading `f32`s but not the same type — so each field is copied across, with `_w: 0.0` explicitly zeroing Jolt's SIMD padding (leaving it uninitialized would be undefined behavior in C++). This hand-marshalling is [decision 3](Architecture) — historically forced by a glam version mismatch between Bevy and `rolt`, now a documented cleanup opportunity.
+
+---
+
+## 10. `spawn_body` — From `BodySpawn` to a Live Body
+
+The full method assembles a `JPC_BodyCreationSettings` from the parameter object. The interesting parts:
+
+**Motion type and quality from the enum:**
+
+```rust
+let motion_type = match spawn.body_type {
+    BodyType::Dynamic => joltc_sys::JPC_MOTION_TYPE_DYNAMIC,
+    BodyType::Static => joltc_sys::JPC_MOTION_TYPE_STATIC,
+    BodyType::Kinematic => joltc_sys::JPC_MOTION_TYPE_KINEMATIC,
+};
+
+let motion_quality = if spawn.use_ccd && spawn.body_type == BodyType::Dynamic {
+    joltc_sys::JPC_MOTION_QUALITY_LINEAR_CAST
+} else {
+    joltc_sys::JPC_MOTION_QUALITY_DISCRETE
+};
+```
+
+CCD ([Continuous Collision Detection](Physics-Concepts)) is silently downgraded to discrete for non-dynamic bodies — statics never move, and kinematics are teleported by code, so tunneling only threatens dynamics.
+
+**Layer assignment** (why these layers exist is [Shapes & Layers](bolt-core-Shapes-and-Layers)):
+
+```rust
+let object_layer = match spawn.body_type {
+    BodyType::Static => OBJECT_LAYER_STATIC.raw(),
+    BodyType::Dynamic | BodyType::Kinematic => OBJECT_LAYER_DYNAMIC.raw(),
+};
+```
+
+**Creation, and the shape-ownership handoff** — this is the subtle part:
+
+```rust
+// SAFETY: settings and shape_ptr are valid, and motion types match Jolt requirements.
+let body_id = unsafe {
+    let body_interface = self.body_interface();
+
+    let id = joltc_sys::JPC_BodyInterface_CreateAndAddBody(
+        body_interface,
+        &settings,
+        joltc_sys::JPC_ACTIVATION_ACTIVATE,
+    );
+
+    joltc_sys::JPC_Shape_Release(shape_ptr);
+
+    id
+};
+```
+
+The shape pointer came from `spawn.shape.create()` — a **reference-counted** C++ object carrying one reference (the full ownership contract is in [Shapes & Layers](bolt-core-Shapes-and-Layers)). `CreateAndAddBody` makes Jolt take its *own* reference, so Bolt immediately `Release`s the one it was holding. Net effect: exactly one reference, owned by Jolt, freed when the body is destroyed. Forget the `Release` and every spawn leaks one C++ shape allocation.
+
+**Post-creation bookkeeping:**
+
+```rust
+// Check for invalid body ID from Jolt (cInvalidBodyID = 0xFFFFFFFF)
+if body_id == INVALID_BODY_ID {
+    return None;
+}
+let index = (body_id & BODY_INDEX_MASK) as usize;
+if index >= self.slots.len() {
+    // Jolt handed out an index beyond our `max_bodies`; only possible
+    // if the world was init'd with a different capacity than ours.
+    return None;
+}
+self.slots[index] = body_id;
+self.user_data[index] = spawn.user_data;
+let handle = BodyHandle(BodyId::new(body_id));
+Some(handle)
+```
+
+Failure modes are `None`, not panics: shape build failure or world-at-capacity both return `None` (bolt-bevy logs and strips the components — see [Systems](bolt-bevy-Systems)). Success writes the *full raw ID* (index + generation) into the slot and stores the user data in the parallel table — the ledger entry that makes every future `is_valid` call work.
+
+---
+
+## 11. The CRUD Methods
+
+All body access follows one template. Two representative methods:
+
+```rust
+pub fn is_active(&self, handle: BodyHandle) -> bool {
+    if !self.is_valid(handle) {
+        return false;
+    }
+    // SAFETY: The body ID occupies a live slot (verified by `is_valid`)
+    // and is confirmed added before querying.
+    unsafe {
+        let body_interface = self.body_interface();
+        if !joltc_sys::JPC_BodyInterface_IsAdded(body_interface, handle.0.raw()) {
+            return false;
+        }
+        joltc_sys::JPC_BodyInterface_IsActive(body_interface, handle.0.raw())
+    }
+}
+```
+
+```rust
+pub fn set_linear_velocity(&mut self, handle: BodyHandle, linear_velocity: Vec3) {
+    if !self.is_valid(handle) {
+        return;
+    }
+    // SAFETY: We verify the body ID is valid and added before mutating its state.
+    unsafe {
+        let body_interface = self.body_interface();
+        if !joltc_sys::JPC_BodyInterface_IsAdded(body_interface, handle.0.raw()) {
+            return;
+        }
+        // … marshal Vec3 → JPC_Vec3, call JPC_BodyInterface_SetLinearVelocity …
+    }
+}
+```
+
+The template, always in this order:
+
+1. **`is_valid(handle)`** — reject unknown/destroyed/stale handles. Queries return `None`/`false`; setters are silent no-ops; `destroy_body` returns `false`.
+2. **`IsAdded` re-check** — a second, engine-side confirmation that the body is actually in the simulation. (A body could have been removed through the `physics_system()` escape hatch without going through the slot table; belt and suspenders.)
+3. **The `unsafe` FFI call**, with a SAFETY comment whose justification is always the same two facts: the handle was validated against the slot table, and the added-check passed.
+
+The full method set:
+
+| Method | Signature | Invalid/stale handle behavior |
+|---|---|---|
+| `is_active` | `(&self, BodyHandle) -> bool` | `false` |
+| `get_transform` | `(&self, BodyHandle) -> Option<(Vec3, Quat)>` | `None` |
+| `get_linear_velocity` | `(&self, BodyHandle) -> Option<Vec3>` | `None` |
+| `get_angular_velocity` | `(&self, BodyHandle) -> Option<Vec3>` | `None` |
+| `set_position_and_rotation` | `(&mut self, BodyHandle, Vec3, Quat)` | no-op (wakes the body: passes `JPC_ACTIVATION_ACTIVATE`) |
+| `set_linear_velocity` | `(&mut self, BodyHandle, Vec3)` | no-op |
+| `set_angular_velocity` | `(&mut self, BodyHandle, Vec3)` | no-op |
+| `destroy_body` | `(&mut self, BodyHandle) -> bool` | `false` |
+
+`set_position_and_rotation` is a **teleport**: it moves the body instantly (no interpolation, no collision response for the transit) and forcefully wakes it, which is why bolt-bevy's [user-transform system](bolt-bevy-Systems) uses exactly this call when *you* move an entity.
+
+### `destroy_body`
+
+```rust
+pub fn destroy_body(&mut self, handle: BodyHandle) -> bool {
+    if !self.is_valid(handle) {
+        return false;
+    }
+    let index = (handle.0.raw() & BODY_INDEX_MASK) as usize;
+
+    // SAFETY: `is_valid` guarantees the ID occupies a live slot — a body
+    // allocated by this PhysicsWorld that has not yet been destroyed.
+    unsafe {
+        let body_interface = self.body_interface();
+        if joltc_sys::JPC_BodyInterface_IsAdded(body_interface, handle.0.raw()) {
+            joltc_sys::JPC_BodyInterface_RemoveBody(body_interface, handle.0.raw());
+        }
+        joltc_sys::JPC_BodyInterface_DestroyBody(body_interface, handle.0.raw());
+    }
+
+    self.slots[index] = INVALID_BODY_ID;
+    self.user_data[index] = 0;
+    true
+}
+```
+
+Remove (detaches from the simulation) then destroy (frees the C++ body), then the crucial last step: the slot is reset to `INVALID_BODY_ID`. From this instant, the handle in your hand is **stale** — its generation no longer matches anything, and every future call rejects it. A double `destroy_body` returns `true` then `false` (contract-tested).
+
+---
+
+## 12. `Drop` — Teardown Ordering Is Load-Bearing
+
+```rust
+impl Drop for PhysicsWorld {
+    fn drop(&mut self) {
+        // SAFETY: Clean up all live bodies before tearing down the physics
+        // system; every non-invalid slot holds a body this world allocated.
+        unsafe {
+            let body_interface = self.body_interface();
+            for &raw in &self.slots {
+                if raw == INVALID_BODY_ID {
+                    continue;
+                }
+                if joltc_sys::JPC_BodyInterface_IsAdded(body_interface, raw) {
+                    joltc_sys::JPC_BodyInterface_RemoveBody(body_interface, raw);
+                }
+                joltc_sys::JPC_BodyInterface_DestroyBody(body_interface, raw);
+            }
+        }
+
+        // SAFETY: Drop ordering is critical. The `physics_system` MUST be dropped first,
+        // as Jolt internally references the job_system and temp_allocator during its shutdown.
+        unsafe {
+            ManuallyDrop::drop(&mut self.physics_system);
+        }
+
+        // SAFETY: Now that the physics system is destroyed, it is safe to delete the allocator and job system.
+        unsafe {
+            JPC_JobSystemThreadPool_delete(self.job_system.as_ptr());
+            JPC_TempAllocatorImpl_delete(self.temp_allocator.as_ptr());
+        }
+    }
+}
+```
+
+Four phases, and the order is not negotiable:
+
+1. **Sweep the slot table.** Every non-empty room's serial is destroyed through the body interface. This is *why the slot table exists as a `Vec` we can iterate*: dropping a world with live bodies must not trip Jolt's internal `JPH_ASSERT(mNumBodies == 0)` — and there is a unit test spawning 10 active bodies and dropping the world to pin exactly that.
+2. **Drop the physics system.** This is the [`ManuallyDrop`](Glossary) payoff: implicit field-drop order would not guarantee "system before its dependencies," so the destructor is invoked explicitly at the exact right line. Jolt's shutdown walks internal state that references the job system and allocator — both must still be alive.
+3. **Delete the job system.**
+4. **Delete the temp allocator.**
+
+Swap steps 2–4 and you have use-after-free during shutdown — the kind of bug that only appears as a crash in *someone else's* code path, days later.
+
+---
+
+## 13. `Send` / `Sync`
+
+```rust
+// SAFETY: The Jolt `PhysicsSystem` is designed for multi-threaded access.
+// SAFETY: The Jolt `PhysicsSystem` and `BodyInterface` are internally synchronized
+// via mutexes (num_body_mutexes). We enforce that `PhysicsWorld` only exposes
+// Jolt state mutation through `&mut self` (exclusive access), ensuring no
+// data races can occur from the Rust side.
+unsafe impl Send for PhysicsWorld {}
+// SAFETY: See Send justification. Jolt's C++ locks make `&self` reads safe across threads.
+unsafe impl Sync for PhysicsWorld {}
+```
+
+Why do these need manual implementation at all? Normally the compiler *derives* thread-safety automatically from a struct's fields. But the fields here are `ManuallyDrop` and raw C++ pointers, for which the compiler must assume the worst — so the safe defaults would be "not `Send`, not `Sync`," and you could never put a `PhysicsWorld` in a Bevy resource (which requires both). The `unsafe impl`s are the programmer telling the compiler: "I have verified this is safe."
+
+The two-line argument, in plain language:
+
+- **`Send`** (movable between threads): the world owns everything it touches, and *all* mutation goes through `&mut self`, which the borrow checker guarantees is exclusive. Two threads can never simultaneously mutate it, so there is no Rust-side data race by construction.
+- **`Sync`** (shareable as `&PhysicsWorld` across threads): the read-only methods (queries, `is_valid`) hit Jolt state that Jolt itself protects with internal mutexes — that's the `num_body_mutexes` parameter passed as `0` ("default") in `new`.
+
+The practical consequence: `PhysicsWorld` works as a `Res<PhysicsWorld>` / `ResMut<PhysicsWorld>` in any Bevy system. Bevy's own scheduler additionally ensures systems reading the same resource don't run concurrently, so the mutex layer is defense in depth, not the first line.
+
+---
+
+## 14. Testing the World
+
+The world's test suite lives in two places, and the split is deliberate ([full story](Testing-Strategy)):
+
+- **In-crate unit tests** (bottom of `world.rs`) are *white-box* — they construct `BodyHandle` values directly through the private field, forging raw IDs to prove that invalid, unallocated, and **stale-generation** handles are rejected. The staleness test literally adds `1 << 23` to a destroyed body's raw ID, bumping the generation while keeping the index.
+- **`bolt-core/tests/handles.rs`** is a separate crate that can *only* use the public API — it proves the contract from the outside: handles stay valid while their body lives, go dead after destroy, double-destroy reports `false`, and cross-world handles never corrupt memory.
+
+---
+
+## Where to next
+
+- [Shapes & Layers](bolt-core-Shapes-and-Layers) — where `ShapeSpec::create()` and the layer filters consumed by `new()` actually live.
+- [Wrapper & Plugin](bolt-bevy-Wrapper-and-Plugin) — how bolt-bevy wraps this type as a Bevy resource.
+- [Physics Concepts](Physics-Concepts) — what `Dynamic`/`Static`/`Kinematic` and CCD mean physically.
