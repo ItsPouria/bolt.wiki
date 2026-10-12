@@ -82,7 +82,7 @@ $$\mathbf{M}_{\text{child}}^{\text{local}} = (\mathbf{M}_{\text{parent}}^{\text{
 
 Bolt implements two-way coordinate translation in `bolt-bevy/src/systems.rs`:
 
-> **Note (0.2.0):** the code below reflects the current API. Bodies are addressed by opaque `BodyHandle`s (wrapped in the `JoltBody` component), collider scale is baked into the shape at spawn from the entity's *global* transform, and the physics world is a thin Bevy resource delegating to `bolt-core`. The math hasn't changed — only the plumbing around it.
+> **Note (0.2.0):** the code below reflects the current API. Bodies are addressed by opaque `BodyHandle`s (wrapped in the `JoltBody` component), collider scale is baked into the shape at spawn from the entity's *global* transform, and the physics world is a thin Bevy resource delegating to `bolt-core`. The math hasn't changed; only the plumbing around it.
 
 ### Phase 1: Spawning Physics Bodies in World Space
 When a new entity with a `RigidBody` or `Collider` is spawned, Bolt computes its true world-space transform on demand with Bevy's `TransformHelper` (so children inherit their parents' positioning), bakes the global scale into the collider, and spawns the body:
@@ -143,7 +143,7 @@ pub fn spawn_physics_bodies(
 }
 ```
 
-The world-space `position`/`rotation` go straight into the [`BodySpawn`](bolt-core-World) parameter object; the global `scale` is multiplied into the collider dimensions by `Collider::to_spec` — `bolt-core` never sees a transform, only final baked geometry.
+The world-space `position`/`rotation` go straight into the [`BodySpawn`](bolt-core-World) parameter object; the global `scale` is multiplied into the collider dimensions by `Collider::to_spec`. `bolt-core` never sees a transform, only final baked geometry.
 
 ---
 
@@ -216,8 +216,8 @@ pub fn sync_transforms(
 
 Details worth noticing:
 
-- `body.0` is the entity's opaque [`BodyHandle`](bolt-core-World) (inside the `JoltBody` component) — the world validates it on every call, so a despawned entity's handle returns `None` rather than touching a recycled body.
-- Statics are excluded by `Without<StaticMarker>` — their transforms never sync, so user repositioning of scenery isn't clobbered.
+- `body.0` is the entity's opaque [`BodyHandle`](bolt-core-World) (inside the `JoltBody` component); the world validates it on every call, so a despawned entity's handle returns `None` rather than touching a recycled body.
+- Statics are excluded by `Without<StaticMarker>`: their transforms never sync, so user repositioning of scenery isn't clobbered.
 - The write-back skips sub-epsilon changes, so resting (sleeping) bodies don't generate change-detection noise every tick.
 - The velocity write-back uses `bypass_change_detection()` so physics-produced velocities don't masquerade as user edits ([full pipeline](bolt-bevy-Systems)).
 
