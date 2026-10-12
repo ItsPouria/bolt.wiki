@@ -22,8 +22,8 @@ Every Jolt body has an ID. It is not a plain number; it is **two numbers packed 
 
 ```mermaid
 packet-beta
-    0: "index (23 bits)"
-    23: "sequence (8 bits)"
+    0-22: "index (23 bits)"
+    23-30: "sequence (8 bits)"
     31: "unused (1 bit)"
 ```
 
