@@ -1,16 +1,16 @@
-# Components — `bolt-bevy/src/components.rs`
+# Components: `bolt-bevy/src/components.rs`
 
 This is the file you touch as a Bolt *user*: every Bevy component that makes an entity physical. The page walks `components.rs` in file order, explains the reflection annotations, and documents the scale-baking policy in `Collider::to_spec` (architectural [decision 5](Architecture)).
 
-First, two annotations you'll see on every component — what they are and why they're here:
+First, two annotations you'll see on every component:
 
-**`#[derive(Component)]` + `#[reflect(Component)]`. The first makes the type usable in Bevy's ECS. The second registers it with Bevy's *reflection* system — the machinery that lets tools (scene serialization, the editor, remote debugging) inspect and reconstruct component data by name at runtime, without knowing the type at compile time. Without it, saving a scene containing your entity would silently drop its physics. Registration itself happens in the [plugin](bolt-bevy-Wrapper-and-Plugin) via `app.register_type::<…>()`.
+**`#[derive(Component)]` + `#[reflect(Component)]`. The first makes the type usable in Bevy's ECS. The second registers it with Bevy's *reflection* system, the machinery that lets tools (scene serialization, the editor, remote debugging) inspect and reconstruct component data by name at runtime, without knowing the type at compile time. Without it, saving a scene containing your entity would silently drop its physics. Registration itself happens in the [plugin](bolt-bevy-Wrapper-and-Plugin) via `app.register_type::<…>()`.
 
 **`#[non_exhaustive]`** on `RigidBody` and `Collider` tells downstream crates the enum may grow variants in future releases, so their `match` arms must include a catch-all. It's a compatibility promise: adding `Collider::ConvexHull` later won't be a breaking change.
 
 ---
 
-## 1. `RigidBody` — how the entity moves
+## 1. `RigidBody`: how the entity moves
 
 ```rust
 #[non_exhaustive]
@@ -30,13 +30,13 @@ pub enum RigidBody {
 
 This is the mirror of `bolt-core`'s [`BodyType`](bolt-core-World); the wrapper `match`es one to the other at spawn time. What the variants mean *physically* is in [Physics Concepts](Physics-Concepts); the short version: **Dynamic** falls and gets pushed, **Static** never moves, **Kinematic** ignores all forces and does exactly what your code tells it (while shoving dynamic bodies aside).
 
-### `#[require(…)]` — components that come along automatically
+### `#[require(…)]`: components that come along automatically
 
 ```rust
 #[require(Transform, LinearVelocity, AngularVelocity)]
 ```
 
-This is Bevy's **required components** mechanism: spawning an entity with a `RigidBody` automatically inserts `Transform`, `LinearVelocity`, and `AngularVelocity` too (unless you already added them). Why it's here: the [systems](bolt-bevy-Systems) assume these exist — the velocity sync systems query them as `Option<&LinearVelocity>`, and required components guarantee the common case is `Some` from the moment of spawning. What breaks without it: every user would have to remember `.insert(LinearVelocity::default())` or their velocities would silently never sync.
+This is Bevy's **required components** mechanism: spawning an entity with a `RigidBody` automatically inserts `Transform`, `LinearVelocity`, and `AngularVelocity` too (unless you already added them). Why it's here: the [systems](bolt-bevy-Systems) assume these exist; the velocity sync systems query them as `Option<&LinearVelocity>`, and required components guarantee the common case is `Some` from the moment of spawning. What breaks without it: every user would have to remember `.insert(LinearVelocity::default())` or their velocities would silently never sync.
 
 A minimal physics entity is therefore just:
 
@@ -52,7 +52,7 @@ commands.spawn((
 
 ---
 
-## 2. `Collider` — the collision shape
+## 2. `Collider`: the collision shape
 
 ```rust
 #[non_exhaustive]
@@ -70,15 +70,15 @@ Mirror of [`ShapeSpec`](bolt-core-Shapes-and-Layers), same four primitives, same
 
 > All dimensions are in **local space** (meters) **before** the entity's `Transform::scale` is applied. When spawned, Bolt will automatically scale these primitives based on the entity's global scale.
 
-In other words: a `Collider` is authored in "modeling units" — you can reuse one `Collider::Sphere { radius: 1.0 }` on entities of any size, and the entity's scale makes it big or small. The baking to final dimensions happens once, below.
+In other words: a `Collider` is authored in "modeling units": you can reuse one `Collider::Sphere { radius: 1.0 }` on entities of any size, and the entity's scale makes it big or small. The baking to final dimensions happens once, below.
 
 Each variant documents its scaling policy inline, on the variant itself:
 
-- **`Box`** — scales each axis independently (a scaled box is a box).
-- **`Sphere`** — *true ellipsoids are not supported by the underlying physics solver*, so a non-uniformly scaled sphere becomes a sphere scaled uniformly by the **largest** scale component (`scale.max_element()`).
-- **`Capsule` / `Cylinder`** — the height follows `scale.y`; the radius follows the **larger** of `scale.x`/`scale.z` (radius must stay uniform, so it takes the conservative-max value).
+- **`Box`**: each axis scales independently (a scaled box is a box).
+- **`Sphere`**: *true ellipsoids are not supported by the underlying physics solver*, so a non-uniformly scaled sphere becomes a sphere scaled uniformly by the **largest** scale component (`scale.max_element()`).
+- **`Capsule` / `Cylinder`**: the height follows `scale.y`; the radius follows the **larger** of `scale.x`/`scale.z` (radius must stay uniform, so it takes the conservative-max value).
 
-### `to_spec` — scale baked at the boundary
+### `to_spec`: scale baked at the boundary
 
 ```rust
 pub(crate) fn to_spec(&self, scale: Vec3) -> ShapeSpec {
@@ -103,18 +103,18 @@ pub(crate) fn to_spec(&self, scale: Vec3) -> ShapeSpec {
 
 This is the single place where Bevy-flavored geometry becomes physics-flavored geometry, and it is [decision 5](Architecture): **the entity scale is multiplied in here, once, and `bolt-core` never sees a transform**. The produced `ShapeSpec` carries final, baked dimensions; the physics world builds exactly that shape and holds no opinion about where it came from.
 
-Why this design? Alternative: pass a scale (or full transform) into `bolt-core` and let it scale shapes at construction. That would drag transform semantics — and eventually hierarchy questions — into the engine-agnostic crate, and it would mean core owns a policy (max-element for spheres, etc.) that is really an engine presentation concern. Keeping it in `to_spec` means core stays pure data-in/data-out, and the scaling policy is documented where users read it: on the `Collider` variants.
+Why this design? Alternative: pass a scale (or full transform) into `bolt-core` and let it scale shapes at construction. That would drag transform semantics, and eventually hierarchy questions, into the engine-agnostic crate, and it would mean core owns a policy (max-element for spheres, etc.) that is really an engine presentation concern. Keeping it in `to_spec` means core stays pure data-in/data-out, and the scaling policy is documented where users read it: on the `Collider` variants.
 
-Note `to_spec` is `pub(crate)` — users never call it; the [spawn system](bolt-bevy-Systems) computes the entity's global scale and the wrapper invokes it inside `spawn_body`.
+Note `to_spec` is `pub(crate)`: users never call it; the [spawn system](bolt-bevy-Systems) computes the entity's global scale and the wrapper invokes it inside `spawn_body`.
 
 Two caveats worth knowing:
 
-- Scale is baked **once at spawn**. Changing an entity's scale after the body exists does not resize the collider (you'd need to despawn/respawn — a future feature, not a current one).
-- The scale used is the entity's **global** scale, computed through the hierarchy via `TransformHelper` (see [Systems](bolt-bevy-Systems)) — so a child entity inherits its parents' scaling correctly.
+- Scale is baked **once at spawn**. Changing an entity's scale after the body exists does not resize the collider (you'd need to despawn/respawn, which is a future feature, not a current one).
+- The scale used is the entity's **global** scale, computed through the hierarchy via `TransformHelper` (see [Systems](bolt-bevy-Systems)), so a child entity inherits its parents' scaling correctly.
 
 ---
 
-## 3. `JoltBody` — the link between entity and body
+## 3. `JoltBody`: the link between entity and body
 
 ```rust
 /// A component attached to Bevy entities that have a live Jolt Physics body.
@@ -133,15 +133,15 @@ impl JoltBody {
 }
 ```
 
-This component is inserted by the [spawn system](bolt-bevy-Systems) once the entity's body exists in Jolt — its presence *is* the "this entity is physical" flag. Three details:
+This component is inserted by the [spawn system](bolt-bevy-Systems) once the entity's body exists in Jolt; its presence *is* the "this entity is physical" flag. Three details:
 
-- **`pub(crate)` field**: outsiders get the handle only through `.handle()`. Nothing to change there — the field is the same unforgeable [`BodyHandle`](bolt-core-World) as core's, just re-exported in a component.
+- **`pub(crate)` field**: outsiders get the handle only through `.handle()`. Nothing to change there: the field is the same unforgeable [`BodyHandle`](bolt-core-World) as core's, just re-exported in a component.
 - **`#[component(immutable)]`**: Bevy won't let systems take `&mut JoltBody`. The handle is assigned at spawn and never rewritten in place; immutability makes "swap someone's handle" unrepresentable. (Bolt removes and re-adds the component through lifecycle [observers](Glossary) instead of mutating it.)
-- **You rarely need it directly** — the systems use it internally — but it's your ticket for manual queries: `world.resource::<PhysicsWorld>().get_transform(entity.get::<JoltBody>()?.handle())`.
+- **You rarely need it directly** (the systems use it internally), but it's your ticket for manual queries: `world.resource::<PhysicsWorld>().get_transform(entity.get::<JoltBody>()?.handle())`.
 
 ---
 
-## 4. `LinearVelocity` / `AngularVelocity` — user-facing motion control
+## 4. `LinearVelocity` / `AngularVelocity`: user-facing motion control
 
 ```rust
 /// The linear velocity of a rigid body in meters per second.
@@ -159,15 +159,15 @@ pub struct LinearVelocity(pub Vec3);
 pub struct AngularVelocity(pub Vec3);
 ```
 
-Newtype wrappers around `Vec3` with public inner fields — `.0` works, and `Deref`/`DerefMut` let you write `velocity.y = 2.0` directly (the [kinematic elevator example](https://github.com/ItsPouria/bolt/blob/main/bolt-examples/src/bin/kinematic_elevator.rs) leans on this). Units: meters/second linear, radians/second angular.
+Newtype wrappers around `Vec3` with public inner fields: `.0` works, and `Deref`/`DerefMut` let you write `velocity.y = 2.0` directly (the [kinematic elevator example](https://github.com/ItsPouria/bolt/blob/main/bolt-examples/src/bin/kinematic_elevator.rs) leans on this). Units: meters/second linear, radians/second angular.
 
 The doc comment promise is the whole [change-detection contract](bolt-bevy-Systems): *modify the component → the `apply_velocities` system notices (via `Changed<LinearVelocity>`) → writes it into Jolt before the next step*. This is how you drive kinematic bodies and apply impulses: they're just component writes.
 
-One nuance: `sync_transforms` writes velocities *back* into these components every tick using `bypass_change_detection()` — otherwise physics-produced velocity changes would look like user edits and echo back into the engine. That asymmetry (user writes propagate down, engine writes don't bounce up) is explained with the code in [Systems](bolt-bevy-Systems).
+One nuance: `sync_transforms` writes velocities *back* into these components every tick using `bypass_change_detection()`; otherwise, physics-produced velocity changes would look like user edits and echo back into the engine. That asymmetry (user writes propagate down, engine writes don't bounce up) is explained with the code in [Systems](bolt-bevy-Systems).
 
 ---
 
-## 5. `StaticMarker` — the sync filter
+## 5. `StaticMarker`: the sync filter
 
 ```rust
 /// A marker component used to efficiently filter out static bodies from transform synchronization.
@@ -176,11 +176,11 @@ One nuance: `sync_transforms` writes velocities *back* into these components eve
 pub struct StaticMarker;
 ```
 
-A **marker component** — carries no data, exists purely to be matched on. Inserted automatically alongside `JoltBody` when the body is `RigidBody::Static`. Why it's here instead of matching on `RigidBody::Static` in queries: `sync_transforms` runs every tick over every body; `With<RigidBody>, Without<StaticMarker>` lets Bevy's archetype system exclude all statics *architecturally* — they never even enter the iteration — rather than testing an enum per entity per frame. What breaks without it: a static floor would get its `Transform` rewritten from the physics world every tick, clobbering any user repositioning and wasting sync bandwidth.
+A **marker component**: it carries no data and exists purely to be matched on. Inserted automatically alongside `JoltBody` when the body is `RigidBody::Static`. Why it's here instead of matching on `RigidBody::Static` in queries: `sync_transforms` runs every tick over every body; `With<RigidBody>, Without<StaticMarker>` lets Bevy's archetype system exclude all statics *architecturally* (they never even enter the iteration) rather than testing an enum per entity per frame. What breaks without it: a static floor would get its `Transform` rewritten from the physics world every tick, clobbering any user repositioning and wasting sync bandwidth.
 
 ---
 
-## 6. `ContinuousCollision` — the CCD opt-in
+## 6. `ContinuousCollision`: the CCD opt-in
 
 ```rust
 /// Enables Continuous Collision Detection (CCD) for a dynamic rigid body.
@@ -192,9 +192,9 @@ A **marker component** — carries no data, exists purely to be matched on. Inse
 pub struct ContinuousCollision;
 ```
 
-Another marker. Its presence at spawn time sets `BodySpawn.use_ccd = true`, which maps to Jolt's `JPC_MOTION_QUALITY_LINEAR_CAST` instead of discrete motion quality (the mapping happens in [`spawn_body`](bolt-core-World)). [What tunneling is and when you need CCD](Physics-Concepts) — one line version: a bullet moving 1000 m/s steps 16 m per frame at 60 Hz and passes straight through a 0.1 m wall between frames; CCD sweeps the motion continuously instead.
+Another marker. Its presence at spawn time sets `BodySpawn.use_ccd = true`, which maps to Jolt's `JPC_MOTION_QUALITY_LINEAR_CAST` instead of discrete motion quality (the mapping happens in [`spawn_body`](bolt-core-World)). For what tunneling is and when you need CCD, see [Physics Concepts](Physics-Concepts). The one-line version: a bullet moving 1000 m/s steps 16 m per frame at 60 Hz and passes straight through a 0.1 m wall between frames; CCD sweeps the motion continuously instead.
 
-Note it's read **once, at spawn** (`Added<RigidBody>` query) — adding the marker to an existing body doesn't retroactively enable CCD.
+Note it's read **once, at spawn** (`Added<RigidBody>` query): adding the marker to an existing body doesn't retroactively enable CCD.
 
 ---
 
@@ -214,6 +214,6 @@ Note it's read **once, at spawn** (`Added<RigidBody>` query) — adding the mark
 
 ## Where to next
 
-- [Wrapper & Plugin](bolt-bevy-Wrapper-and-Plugin) — the resource and plugin that consume these components.
-- [Systems](bolt-bevy-Systems) — the pipeline that reads them every tick.
-- [Physics Concepts](Physics-Concepts) — the meaning behind `Dynamic`/`Kinematic`/CCD.
+- [Wrapper & Plugin](bolt-bevy-Wrapper-and-Plugin): the resource and plugin that consume these components.
+- [Systems](bolt-bevy-Systems): the pipeline that reads them every tick.
+- [Physics Concepts](Physics-Concepts): the meaning behind `Dynamic`/`Kinematic`/CCD.
