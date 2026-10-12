@@ -20,16 +20,13 @@ const BODY_INDEX_MASK: u32 = 0x007f_ffff;
 
 Every Jolt body has an ID. It is not a plain number; it is **two numbers packed into 32 bits**:
 
+```mermaid
+packet-beta
+    0: "index (23 bits)"
+    23: "sequence number (8 bits)"
 ```
- Jolt BodyID (32 bits)
-┌─────────────────────────┬───────────┐
-│   sequence number (8b)  │ index (23b)│
-└─────────────────────────┴───────────┘
-  bits 23..=31                bits 0..=22
-  "which generation of       "which slot in
-   this slot is live?"        the table?"
-        ◀── BODY_INDEX_MASK = 0x007f_ffff covers only this side
-```
+
+Reading a raw ID with `raw & BODY_INDEX_MASK` keeps the index bits and discards the rest; the sequence bits ride along in the ID untouched, which is what lets stale handles be detected.
 
 - The **index** (low 23 bits) addresses a slot in `PhysicsWorld`'s bookkeeping tables. 23 bits means at most 8,388,607 bodies, a limit Jolt itself enforces.
 - The **sequence number**, usually called a **generation counter**, is bumped every time a slot is freed and reused. Two handles can point at the *same index* while referring to *different bodies*; the generation is what tells them apart.
