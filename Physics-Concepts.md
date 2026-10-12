@@ -1,10 +1,10 @@
 # Physics Concepts
 
-The other pages explain Bolt's *code*. This one explains the *physics* the code is managing — the concepts a game programmer needs but rarely gets taught: motion types, velocities, CCD, sleeping, and what a physics "step" actually does inside Jolt. Each section ends with where the concept surfaces in Bolt's API.
+The other pages explain Bolt's *code*. This one explains the *physics* the code is managing, the concepts a game programmer needs but rarely gets taught: motion types, velocities, CCD, sleeping, and what a physics "step" actually does inside Jolt. Each section ends with where the concept surfaces in Bolt's API.
 
 ---
 
-## 1. The Simulation Step — what "running physics" means
+## 1. The Simulation Step: what "running physics" means
 
 A physics engine is a numerical integrator: it takes the state of every body (position, orientation, velocity) and advances it by a slice of time, `delta_time`. Between two rendered frames, "running physics" means executing this pipeline:
 
@@ -22,17 +22,17 @@ step(delta_time, collision_steps)
 
 Two of those stages are jargon you'll see everywhere:
 
-**Broadphase** — the cheap, coarse pass that answers *"which pairs of bodies might be touching?"* Every body is wrapped in a simple bounding volume and filed into an acceleration structure (a spatial tree — this is what Jolt's [broadphase layers](bolt-core-Shapes-and-Layers) subdivide). Two distant bodies' bounds don't overlap ⇒ the pair is discarded without ever looking at real geometry. What breaks without it: checking all N bodies against all others is ~N²/2 shape tests — at 10,000 bodies that's 50 million expensive queries per substep.
+**Broadphase** is the cheap, coarse pass that answers *"which pairs of bodies might be touching?"* Every body is wrapped in a simple bounding volume and filed into an acceleration structure (a spatial tree; this is what Jolt's [broadphase layers](bolt-core-Shapes-and-Layers) subdivide). Two distant bodies' bounds don't overlap ⇒ the pair is discarded without ever looking at real geometry. What breaks without it: checking all N bodies against all others is ~N²/2 shape tests. At 10,000 bodies that's 50 million expensive queries per substep.
 
-**Narrowphase** — the precise pass that takes the broadphase's shortlist and asks *"do these actual shapes intersect, and if so, exactly where and how deep?"* This produces the contact points the solver consumes. It's the expensive, per-shape-pair geometry math — the reason the broadphase exists to pre-filter it.
+**Narrowphase** is the precise pass that takes the broadphase's shortlist and asks *"do these actual shapes intersect, and if so, exactly where and how deep?"* This produces the contact points the solver consumes. It's the expensive, per-shape-pair geometry math, which is why the broadphase exists to pre-filter it.
 
-**Substeps / collision steps.** The step is split into `collision_steps` substeps, each running the full pipeline on a fraction of `delta_time`. More substeps = smaller time slices = more accurate stacking, less tunneling, more stable contact resolution — at proportionally more CPU. Bolt exposes this as `PhysicsConfig.collision_steps`, read per tick by `step_physics` ([why it's a per-tick knob, not a world property](bolt-bevy-Wrapper-and-Plugin)). The [headless benchmark](Testing-Strategy) takes it as its second CLI argument precisely so you can measure this trade-off (`hello_world` runs with 4).
+**Substeps / collision steps.** The step is split into `collision_steps` substeps, each running the full pipeline on a fraction of `delta_time`. More substeps = smaller time slices = more accurate stacking, less tunneling, more stable contact resolution, at proportionally more CPU. Bolt exposes this as `PhysicsConfig.collision_steps`, read per tick by `step_physics` ([why it's a per-tick knob, not a world property](bolt-bevy-Wrapper-and-Plugin)). The [headless benchmark](Testing-Strategy) takes it as its second CLI argument precisely so you can measure this trade-off (`hello_world` runs with 4).
 
-**Fixed timestep.** Physics must advance by a *constant* `delta_time` (Bevy's `FixedUpdate` runs it at 64 Hz by default), not the frame's variable delta. Why: integrators are only stable/accurate for a known dt — a frame drop to 20 fps would otherwise make the next step 50 ms long, exploding stacked bodies through each other. With a fixed clock, a slow frame simply runs *more* physics steps (up to Bevy's catch-up limit) to simulate the same wall-clock time. `step_physics` reads `time.delta_secs()` from `Time<Fixed>` for exactly this reason, and Bolt's [test suite](Testing-Strategy) pins that a 1 ms time advance does *not* trigger a step.
+**Fixed timestep.** Physics must advance by a *constant* `delta_time` (Bevy's `FixedUpdate` runs it at 64 Hz by default), not the frame's variable delta. Why: integrators are only stable/accurate for a known dt. A frame drop to 20 fps would otherwise make the next step 50 ms long, exploding stacked bodies through each other. With a fixed clock, a slow frame simply runs *more* physics steps (up to Bevy's catch-up limit) to simulate the same wall-clock time. `step_physics` reads `time.delta_secs()` from `Time<Fixed>` for exactly this reason, and Bolt's [test suite](Testing-Strategy) pins that a 1 ms time advance does *not* trigger a step.
 
 ---
 
-## 2. Motion Types — `Dynamic`, `Static`, `Kinematic`
+## 2. Motion Types: `Dynamic`, `Static`, `Kinematic`
 
 Every body is exactly one of these, chosen by the [`RigidBody`](bolt-bevy-Components) component:
 
@@ -45,11 +45,11 @@ Every body is exactly one of these, chosen by the [`RigidBody`](bolt-bevy-Compon
 | Moved by | the simulation | never | **your code** (velocity/teleport) |
 | Typical use | crates, debris, the player | terrain, floors, walls | elevators, moving platforms, doors |
 
-The mental model: a **dynamic** body is a puppet of the simulation; a **static** body is part of the scenery; a **kinematic** body is animated by your code *but still participates in collisions* — it will shove dynamic bodies out of the way, which is why elevators and moving platforms are kinematic rather than just "a `Transform` animated in `Update`" (that would clip through everything).
+The mental model: a **dynamic** body is a puppet of the simulation; a **static** body is part of the scenery; a **kinematic** body is animated by your code *but still participates in collisions*; it will shove dynamic bodies out of the way, which is why elevators and moving platforms are kinematic rather than just "a `Transform` animated in `Update`" (that would clip through everything).
 
-Kinematics ignore gravity completely — [the test `test_kinematic_body_defies_gravity`](Testing-Strategy) spawns one at Y=10 and asserts it's *still exactly there* a simulated second later. You drive kinematics by writing [`LinearVelocity`](bolt-bevy-Components) (change detection carries it into Jolt), or by teleporting via the `Transform`.
+Kinematics ignore gravity completely: [the test `test_kinematic_body_defies_gravity`](Testing-Strategy) spawns one at Y=10 and asserts it's *still exactly there* a simulated second later. You drive kinematics by writing [`LinearVelocity`](bolt-bevy-Components) (change detection carries it into Jolt), or by teleporting via the `Transform`.
 
-At the FFI level ([spawn_body](bolt-core-World)), the `BodyType` enum maps to Jolt's `JPC_MOTION_TYPE_{DYNAMIC,STATIC,KINEMATIC}` — motion type is baked into the body at creation and can't be changed without respawning.
+At the FFI level ([spawn_body](bolt-core-World)), the `BodyType` enum maps to Jolt's `JPC_MOTION_TYPE_{DYNAMIC,STATIC,KINEMATIC}`; motion type is baked into the body at creation and can't be changed without respawning.
 
 ---
 
@@ -57,22 +57,22 @@ At the FFI level ([spawn_body](bolt-core-World)), the `BodyType` enum maps to Jo
 
 **Gravity** is a global acceleration, not a per-body force: `Gravity(Vec3)` defaults to `(0.0, -9.81, 0.0)` (Earth, meters per second squared), and the `apply_gravity` system pushes changes into Jolt when the resource is modified. A top-down game sets `Gravity(Vec3::ZERO)`; a space game might aim it somewhere weird. Only **dynamic** bodies respond to it.
 
-**Linear velocity** — the body's speed and direction, in **meters per second**. 10 m/s ≈ 36 km/h; a 1 m cube crossing the screen at 10 m/s covers ten body-widths per second.
+**Linear velocity** is the body's speed and direction, in **meters per second**. 10 m/s ≈ 36 km/h; a 1 m cube crossing the screen at 10 m/s covers ten body-widths per second.
 
-**Angular velocity** — rotational speed around each axis, in **radians per second** (2π rad/s = one full revolution per second). It's a `Vec3` whose *direction* is the rotation axis and whose *magnitude* is the speed (right-hand rule).
+**Angular velocity** is rotational speed around each axis, in **radians per second** (2π rad/s = one full revolution per second). It's a `Vec3` whose *direction* is the rotation axis and whose *magnitude* is the speed (right-hand rule).
 
 Both are plain [`LinearVelocity`/`AngularVelocity` components](bolt-bevy-Components) you read *and* write:
 
-- **Writing** is how you apply impulses and drive kinematics — `apply_velocities` notices the `Changed` and pushes into Jolt before the next step.
+- **Writing** is how you apply impulses and drive kinematics: `apply_velocities` notices the `Changed` and pushes into Jolt before the next step.
 - **Reading** gives ground truth: after `sync_transforms`, the components hold what the engine *actually* produced (a landed box reads `0.0`, not its launch velocity), because the write-back uses `bypass_change_detection` to stay invisible to the change-detection system.
 
 ---
 
-## 4. CCD — Continuous Collision Detection
+## 4. CCD: Continuous Collision Detection
 
-**The problem (tunneling).** Discrete physics moves bodies in *jumps*: position at 16.6 ms ago → position now, with nothing in between. A bullet at 1000 m/s travels ~16.6 m per 60 Hz step. A 0.2 m wall between its old and new position is simply *skipped* — no overlap ever exists during a sampled instant, so no collision is ever detected. The bullet tunnels through. The same failure shows up (milder) as fast bodies visibly sinking a few centimeters into floors each frame.
+**The problem (tunneling).** Discrete physics moves bodies in *jumps*: position at 16.6 ms ago → position now, with nothing in between. A bullet at 1000 m/s travels ~16.6 m per 60 Hz step. A 0.2 m wall between its old and new position is simply *skipped*: no overlap ever exists during a sampled instant, so no collision is ever detected. The bullet tunnels through. The same failure shows up (milder) as fast bodies visibly sinking a few centimeters into floors each frame.
 
-**The fix.** CCD — *Continuous Collision Detection* — changes the motion quality of the body from `JPC_MOTION_QUALITY_DISCRETE` to `JPC_MOTION_QUALITY_LINEAR_CAST`: instead of testing where the body *is*, the engine tests the *swept volume* of its entire motion during the step and finds the first impact along the path, like a tiny raycast for the whole body. The cost is extra broadphase/narrowphase work per moving CCD body — which is why it's an opt-in marker in Bolt, not a global default:
+**The fix.** CCD (*Continuous Collision Detection*) changes the motion quality of the body from `JPC_MOTION_QUALITY_DISCRETE` to `JPC_MOTION_QUALITY_LINEAR_CAST`: instead of testing where the body *is*, the engine tests the *swept volume* of its entire motion during the step and finds the first impact along the path, like a tiny raycast for the whole body. The cost is extra broadphase/narrowphase work per moving CCD body, which is why it's an opt-in marker in Bolt, not a global default:
 
 ```rust
 // spawn-time opt-in; read once by spawn_physics_bodies
@@ -90,9 +90,9 @@ Rules of thumb: CCD only matters for **dynamic** bodies (statics never move; kin
 
 ## 5. Active and Sleeping Bodies
 
-Simulating 10,000 falling crates is expensive; simulating 10,000 crates *resting on the ground, not moving* should be free. That's **sleeping**: once a body's velocity stays below thresholds for a while, Jolt marks it inactive and skips it in every stage of the step — it keeps its position, wakes instantly on contact with an awake body, and costs ~nothing. This is why the [headless benchmark](Testing-Strategy) stacks bodies so they "collide, settle, and (eventually) sleep — a realistic workload": a benchmark of 1000 permanently-tumbling bodies would report numbers your game will never actually pay.
+Simulating 10,000 falling crates is expensive; simulating 10,000 crates *resting on the ground, not moving* should be free. That's **sleeping**: once a body's velocity stays below thresholds for a while, Jolt marks it inactive and skips it in every stage of the step; it keeps its position, wakes instantly on contact with an awake body, and costs ~nothing. This is why the [headless benchmark](Testing-Strategy) stacks bodies so they "collide, settle, and (eventually) sleep," a realistic workload: a benchmark of 1000 permanently-tumbling bodies would report numbers your game will never actually pay.
 
-Bolt's window into this is `is_active(handle)` — "awake and simulated":
+Bolt's window into this is `is_active(handle)` ("awake and simulated"):
 
 ```rust
 /// Returns whether the body with the given ID is active (awake and
@@ -105,19 +105,19 @@ Uses: skip custom per-body logic for sleeping bodies, count "how much is actuall
 
 Two interactions worth knowing:
 
-- **Teleporting wakes.** [`set_position_and_rotation`](bolt-core-World) passes `JPC_ACTIVATION_ACTIVATE` — a teleported body is force-awake (otherwise it might "move" while asleep and never re-collide).
+- **Teleporting wakes.** [`set_position_and_rotation`](bolt-core-World) passes `JPC_ACTIVATION_ACTIVATE`; a teleported body is force-awake (otherwise it might "move" while asleep and never re-collide).
 - **Layer filters are why sleeping is safe**: a sleeping body still sits in the broadphase tree, so an awake body moving into its space wakes it. Sleep is an optimization of *work*, not an exclusion from *collision*.
 
 ---
 
-## 6. Units — the one convention Bolt never negotiates
+## 6. Units: the one convention Bolt never negotiates
 
-Jolt is tuned for **meters, kilograms, seconds**. All Bolt surfaces follow: positions and half-extents in meters, linear velocity in m/s, angular velocity in rad/s, gravity in m/s². If your game world uses different units, convert *at the boundary* (scale your `Transform`s) — feeding centimeters into a meter-tuned solver makes stacking twitchy and tunnels likely, and no amount of substeps fully fixes wrong units.
+Jolt is tuned for **meters, kilograms, seconds**. All Bolt surfaces follow: positions and half-extents in meters, linear velocity in m/s, angular velocity in rad/s, gravity in m/s². If your game world uses different units, convert *at the boundary* (scale your `Transform`s). Feeding centimeters into a meter-tuned solver makes stacking twitchy and tunnels likely, and no amount of substeps fully fixes wrong units.
 
 ---
 
 ## Where to next
 
-- [The Physics World](bolt-core-World) — `step()` and friends at the code level.
-- [Components](bolt-bevy-Components) — motion types and CCD as user-facing components.
-- [Testing Strategy](Testing-Strategy) — measuring real step cost with the headless bench.
+- [The Physics World](bolt-core-World): `step()` and friends at the code level.
+- [Components](bolt-bevy-Components): motion types and CCD as user-facing components.
+- [Testing Strategy](Testing-Strategy): measuring real step cost with the headless bench.
