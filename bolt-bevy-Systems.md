@@ -1,12 +1,12 @@
-# Systems & the FixedUpdate Pipeline — `bolt-bevy/src/systems.rs`
+# Systems & the FixedUpdate Pipeline: `bolt-bevy/src/systems.rs`
 
 Every behavior Bolt exhibits each tick lives in this one file: five ordered stages, six systems, three lifecycle observers. This page walks the file in order, then assembles the whole tick into a diagram. The prerequisite for reading it is one Bevy concept:
 
-**Change detection.** Every component and resource in Bevy tracks when it was last mutated. A query filter like `Changed<Transform>` matches only entities whose `Transform` was written since that system last ran. This is how Bolt tells "the user moved this" apart from "physics moved this" — physics-driven writes are *hidden* from change detection (you'll see `bypass_change_detection()` below), so anything that *does* fire a `Changed` filter is, by construction, a user edit. What breaks without it: Bolt would either teleport bodies back every tick (fighting physics) or re-upload every body every tick (wasting the entire frame budget).
+**Change detection.** Every component and resource in Bevy tracks when it was last mutated. A query filter like `Changed<Transform>` matches only entities whose `Transform` was written since that system last ran. This is how Bolt tells "the user moved this" apart from "physics moved this": physics-driven writes are *hidden* from change detection (you'll see `bypass_change_detection()` below), so anything that *does* fire a `Changed` filter is, by construction, a user edit. What breaks without it: Bolt would either teleport bodies back every tick (fighting physics) or re-upload every body every tick (wasting the entire frame budget).
 
 ---
 
-## 1. `PhysicsSet` — the pipeline skeleton
+## 1. `PhysicsSet`: the pipeline skeleton
 
 ```rust
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -24,7 +24,7 @@ pub enum PhysicsSet {
 }
 ```
 
-A `SystemSet` is a named ordering anchor: systems join a set, and the [plugin](bolt-bevy-Wrapper-and-Plugin) orders the sets with `.chain()`. The full tick, all inside Bevy's `FixedUpdate` schedule (which runs 0..N times per rendered frame on a fixed clock — see [Physics Concepts](Physics-Concepts)):
+A `SystemSet` is a named ordering anchor: systems join a set, and the [plugin](bolt-bevy-Wrapper-and-Plugin) orders the sets with `.chain()`. The full tick, all inside Bevy's `FixedUpdate` schedule (which runs 0..N times per rendered frame on a fixed clock; see [Physics Concepts](Physics-Concepts)):
 
 ```
 FixedUpdate (runs 0..N × per frame, fixed Δt)
@@ -46,7 +46,7 @@ The reading order to keep in mind: **downstream first** (user intent flows ECS �
 
 ---
 
-## 2. Stage 1 — `spawn_physics_bodies`
+## 2. Stage 1: `spawn_physics_bodies`
 
 ```rust
 pub fn spawn_physics_bodies(
@@ -105,9 +105,9 @@ if let Some(id) = body_id {
 }
 ```
 
-On success: `JoltBody` inserted (the entity↔body link), plus [`StaticMarker`](bolt-bevy-Components) for statics. On failure (invalid collider dims, world at capacity): log, then *strip the physics components* — a `RigidBody`/`Collider` pair that silently has no body behind it would be confusing at best, and removing them also resets the lifecycle: if user code re-adds the components later, `Added` fires again and the spawn is deliberately retried. There's a unit test (`test_spawn_physics_bodies_failure`) pinning that a negative-extents entity ends up with no `JoltBody`.
+On success: `JoltBody` inserted (the entity↔body link), plus [`StaticMarker`](bolt-bevy-Components) for statics. On failure (invalid collider dims, world at capacity), log, then *strip the physics components*. A `RigidBody`/`Collider` pair that silently has no body behind it would be confusing at best, and removing them also resets the lifecycle: if user code re-adds the components later, `Added` fires again and the spawn is deliberately retried. There's a unit test (`test_spawn_physics_bodies_failure`) pinning that a negative-extents entity ends up with no `JoltBody`.
 
-**The flush barrier.** The `JoltBody` insertions are queued `Commands` — they don't exist yet. The [plugin](bolt-bevy-Wrapper-and-Plugin) schedules Bevy's built-in `ApplyDeferred` system immediately after `PhysicsSet::Spawn`:
+**The flush barrier.** The `JoltBody` insertions are queued `Commands`; they don't exist yet. The [plugin](bolt-bevy-Wrapper-and-Plugin) schedules Bevy's built-in `ApplyDeferred` system immediately after `PhysicsSet::Spawn`:
 
 ```rust
 // Flush spawn commands immediately so JoltBody is queryable in the same tick
@@ -116,11 +116,11 @@ ApplyDeferred
     .before(crate::systems::PhysicsSet::ApplyVelocities),
 ```
 
-Without that barrier, stage 2 (`apply_velocities`, which queries `&JoltBody`) wouldn't see the new components until Bevy's next automatic sync point — a brand-new kinematic platform's initial velocity would silently vanish for a tick. What breaks without it: first-tick velocity, and the `Without<JoltBody>` dedupe guarantee (query filters are only re-evaluated across sync points).
+Without that barrier, stage 2 (`apply_velocities`, which queries `&JoltBody`) wouldn't see the new components until Bevy's next automatic sync point; a brand-new kinematic platform's initial velocity would silently vanish for a tick. What breaks without it: first-tick velocity, and the `Without<JoltBody>` dedupe guarantee (query filters are only re-evaluated across sync points).
 
 ---
 
-## 3. Stage 2 — `apply_velocities` (user edits flow down)
+## 3. Stage 2: `apply_velocities` (user edits flow down)
 
 ```rust
 pub fn apply_velocities(
@@ -141,11 +141,11 @@ pub fn apply_velocities(
 }
 ```
 
-The canonical change-detection system: it only iterates entities whose velocity components were *modified by user code this tick*. Remember why that works: stage 5 (`sync_transforms`) writes physics-produced velocities back with `bypass_change_detection()`, so those writes never fire `Changed` here. Anything this system sees is a genuine user edit — a kinematic platform's script, an impulse, a gameplay teleport-with-velocity.
+The canonical change-detection system: it only iterates entities whose velocity components were *modified by user code this tick*. Remember why that works: stage 5 (`sync_transforms`) writes physics-produced velocities back with `bypass_change_detection()`, so those writes never fire `Changed` here. Anything this system sees is a genuine user edit: a kinematic platform's script, an impulse, a gameplay teleport-with-velocity.
 
 This is *the* supported way to move kinematic bodies (the [kinematic_elevator example](https://github.com/ItsPouria/bolt/blob/main/bolt-examples/src/bin/kinematic_elevator.rs) is nothing but a system that writes `LinearVelocity`).
 
-### `apply_user_transforms` — teleporting by moving the `Transform`
+### `apply_user_transforms`: teleporting by moving the `Transform`
 
 Also in `ApplyVelocities`, explicitly `.after(apply_velocities)`:
 
@@ -157,7 +157,7 @@ pub fn apply_user_transforms(
 ) {
 ```
 
-Runs over entities whose `Transform` changed. Since `sync_transforms` (stage 5) suppresses change detection on its own writes, a match here means a *user* moved the entity. But a raw `Changed<Transform>` can also fire from stage 5's legitimate work in some edge orderings — so instead of teleporting blindly, it **verifies divergence against Jolt's authoritative state**:
+Runs over entities whose `Transform` changed. Since `sync_transforms` (stage 5) suppresses change detection on its own writes, a match here means a *user* moved the entity. But a raw `Changed<Transform>` can also fire from stage 5's legitimate work in some edge orderings, so instead of teleporting blindly, it **verifies divergence against Jolt's authoritative state**:
 
 ```rust
 if let Some((world_pos, world_rot)) = physics_world.get_transform(body.0) {
@@ -169,13 +169,13 @@ if let Some((world_pos, world_rot)) = physics_world.get_transform(body.0) {
 }
 ```
 
-Only if ECS and Jolt genuinely disagree (beyond an epsilon) does it call `set_position_and_rotation` — core's teleport, which also wakes the sleeping body. Child entities get their world transform computed through `TransformHelper` first, so moving a *parent* correctly teleports the physical child through the hierarchy.
+Only if ECS and Jolt genuinely disagree (beyond an epsilon) does it call `set_position_and_rotation`, core's teleport, which also wakes the sleeping body. Child entities get their world transform computed through `TransformHelper` first, so moving a *parent* correctly teleports the physical child through the hierarchy.
 
-Note the threshold: `1e-4` squared-distance on position and `1e-4` on the rotation dot product. This is a deliberate *coarser* epsilon than `sync_transforms` uses (next section) — this system's job is catching real user edits, not fighting float noise.
+Note the threshold: `1e-4` squared-distance on position and `1e-4` on the rotation dot product. This is a deliberate *coarser* epsilon than `sync_transforms` uses (next section); this system's job is catching real user edits, not fighting float noise.
 
 ---
 
-## 4. Stage 3 — `apply_gravity`
+## 4. Stage 3: `apply_gravity`
 
 ```rust
 pub fn apply_gravity(mut world: ResMut<PhysicsWorld>, gravity: Res<Gravity>) {
@@ -185,11 +185,11 @@ pub fn apply_gravity(mut world: ResMut<PhysicsWorld>, gravity: Res<Gravity>) {
 }
 ```
 
-Covered in [Wrapper & Plugin](bolt-bevy-Wrapper-and-Plugin): one `Res` change-check, one FFI call, only when `Gravity` was actually modified. Stages 2 and 3 exist *because* `step_physics` (stage 4) is the point of no return — user intent must land in Jolt before time advances.
+Covered in [Wrapper & Plugin](bolt-bevy-Wrapper-and-Plugin): one `Res` change-check, one FFI call, only when `Gravity` was actually modified. Stages 2 and 3 exist *because* `step_physics` (stage 4) is the point of no return: user intent must land in Jolt before time advances.
 
 ---
 
-## 5. Stage 4 — `step_physics`
+## 5. Stage 4: `step_physics`
 
 ```rust
 pub fn step_physics(
@@ -202,11 +202,11 @@ pub fn step_physics(
 }
 ```
 
-Two inputs: the **fixed** timestep from `Time<Fixed>` (not the frame's variable delta — that's the entire point of running in `FixedUpdate`), and `collision_steps` read fresh from `PhysicsConfig` each tick — the field that is [deliberately absent from `WorldConfig`](bolt-bevy-Wrapper-and-Plugin) because it's a per-tick policy, not a world property. This is the only system in Bolt that advances time.
+Two inputs: the **fixed** timestep from `Time<Fixed>` (not the frame's variable delta; that's the entire point of running in `FixedUpdate`), and `collision_steps` read fresh from `PhysicsConfig` each tick, the field that is [deliberately absent from `WorldConfig`](bolt-bevy-Wrapper-and-Plugin) because it's a per-tick policy, not a world property. This is the only system in Bolt that advances time.
 
 ---
 
-## 6. Stage 5 — `sync_transforms` (results flow back up)
+## 6. Stage 5: `sync_transforms` (results flow back up)
 
 The largest system. Its query:
 
@@ -223,7 +223,7 @@ mut query: Query<
 >,
 ```
 
-`Without<StaticMarker>` — statics are excluded *architecturally* (see the [marker's rationale](bolt-bevy-Components)). Everything else gets its transform (and velocities) rewritten from the simulation every tick.
+`Without<StaticMarker>`: statics are excluded *architecturally* (see the [marker's rationale](bolt-bevy-Components)). Everything else gets its transform (and velocities) rewritten from the simulation every tick.
 
 ### The write-back with a deadband
 
@@ -232,7 +232,7 @@ const POS_EPSILON_SQ: f32 = 1e-6;
 const ROT_EPSILON: f32 = 1e-5;
 ```
 
-For root entities (no parent), Jolt's world-space position goes straight into `Transform` — but only if it differs by more than the epsilon:
+For root entities (no parent), Jolt's world-space position goes straight into `Transform`, but only if it differs by more than the epsilon:
 
 ```rust
 if transform.translation.distance_squared(world_pos) > POS_EPSILON_SQ
@@ -243,7 +243,7 @@ if transform.translation.distance_squared(world_pos) > POS_EPSILON_SQ
 }
 ```
 
-The deadband skips writes for bodies that moved a fraction of a millimeter — sleeping/stacked bodies would otherwise generate dirty writes every tick, which matters both for performance and because a `Changed<Transform>` would trip [`apply_user_transforms`](#3-stage-2--apply_velocities-user-edits-flow-down) into pointless divergence checks.
+The deadband skips writes for bodies that moved a fraction of a millimeter: sleeping/stacked bodies would otherwise generate dirty writes every tick, which matters both for performance and because a `Changed<Transform>` would trip [`apply_user_transforms`](#3-stage-2-apply_velocities-user-edits-flow-down) into pointless divergence checks.
 
 ### Children: the inverse-affine trick
 
@@ -259,9 +259,9 @@ if let Some(parent_global) = child_of.and_then(|c| parents.get(c.parent()).ok())
 }
 ```
 
-The scale component is discarded (`_`) — physics shapes had scale [baked in at spawn](bolt-bevy-Components), and re-deriving a local scale here would fight with the way Bevy propagates it. That page's two hierarchy tests (`test_child_entity_spawns_at_world_coordinates`, `test_child_entity_dynamic_sync_transforms`) pin this behavior end-to-end.
+The scale component is discarded (`_`): physics shapes had scale [baked in at spawn](bolt-bevy-Components), and re-deriving a local scale here would fight with the way Bevy propagates it. That page's two hierarchy tests (`test_child_entity_spawns_at_world_coordinates`, `test_child_entity_dynamic_sync_transforms`) pin this behavior end-to-end.
 
-### Velocity write-back — `bypass_change_detection`
+### Velocity write-back: `bypass_change_detection`
 
 ```rust
 if let Some(mut velocity) = lin_vel {
@@ -273,19 +273,19 @@ if let Some(mut velocity) = lin_vel {
 }
 ```
 
-After the simulation, the ECS velocity components are overwritten with what the engine actually produced — so your gameplay code reading `LinearVelocity` sees ground truth (a box that hit the floor reports zero, not the launch velocity). The crucial detail is `bypass_change_detection()`:
+After the simulation, the ECS velocity components are overwritten with what the engine actually produced, so your gameplay code reading `LinearVelocity` sees ground truth (a box that hit the floor reports zero, not the launch velocity). The crucial detail is `bypass_change_detection()`:
 
 > `bypass_change_detection()` mutates the component *without* updating its change tick. From Bevy's perspective, nobody touched it.
 
-Why that's load-bearing: if this write fired `Changed<LinearVelocity>`, stage 2 on the *next* tick would read the physics-produced velocity as a "user edit" and echo it straight back into Jolt — harmless on tick one, but it would also permanently mark every moving body as changed, defeating the entire `Changed<>` optimization, and it would make user edits and engine writes indistinguishable. The `if velocity.0 != jolt_vel` guard above it avoids even the no-op write when the values already agree.
+Why that's load-bearing: if this write fired `Changed<LinearVelocity>`, stage 2 on the *next* tick would read the physics-produced velocity as a "user edit" and echo it straight back into Jolt. The echo is harmless on tick one, but it would permanently mark every moving body as changed, defeating the entire `Changed<>` optimization, and it would make user edits and engine writes indistinguishable. The `if velocity.0 != jolt_vel` guard above it avoids even the no-op write when the values already agree.
 
 This is the asymmetry that makes the whole pipeline coherent: **user writes are loud, engine writes are silent.**
 
 ---
 
-## 7. The Observers — cleanup without polling
+## 7. The Observers: cleanup without polling
 
-An **observer** is Bevy's event-driven callback: it runs *immediately when the event fires*, not on a schedule. Bolt uses three, all reacting to `Remove<…>` events — cleanup logic that would otherwise need a polling system scanning for orphaned handles every tick.
+An **observer** is Bevy's event-driven callback: it runs *immediately when the event fires*, not on a schedule. Bolt uses three, all reacting to `Remove<…>` events: cleanup logic that would otherwise need a polling system scanning for orphaned handles every tick.
 
 **The cascade, bottom up:**
 
@@ -307,7 +307,7 @@ pub fn cleanup_despawned_physics_bodies(
 }
 ```
 
-`On<Remove<JoltBody>>` fires whether the component was removed directly, or *implicitly* — including when the whole entity is despawned, because despawning removes all components. This one observer is why [the test suite](Testing-Strategy) can assert "despawn in Bevy ⇒ body destroyed in Jolt" with no leak.
+`On<Remove<JoltBody>>` fires whether the component was removed directly or *implicitly* (including when the whole entity is despawned, because despawning removes all components). This one observer is why [the test suite](Testing-Strategy) can assert "despawn in Bevy ⇒ body destroyed in Jolt" with no leak.
 
 The other two make the `RigidBody`/`Collider` components the *source of truth*:
 
@@ -325,14 +325,14 @@ pub fn remove_jolt_body_on_collider_removal(event: On<Remove<Collider>>, mut com
 }
 ```
 
-Removing either component removes `JoltBody` — which fires the first observer, which destroys the body. A chain of three tiny reactions replaces what would otherwise be three polling systems; and because observers run within command flushes, a despawned entity's physics body is gone before the next `FixedUpdate`, with no window where a destroyed-entity handle could be used.
+Removing either component removes `JoltBody`, which fires the first observer, which destroys the body. A chain of three tiny reactions replaces what would otherwise be three polling systems; and because observers run within command flushes, a despawned entity's physics body is gone before the next `FixedUpdate`, with no window where a destroyed-entity handle could be used.
 
-Why observers instead of a "sync orphaned handles" system? A poller would burn iterations every tick and — worse — would leave bodies alive for up to a tick after their entity vanished, during which their handles could still be addressed. Event-driven cleanup closes that window completely. What breaks without the observers: every `despawn()` leaks a C++ body until the world is dropped — the exact scenario `test_despawn_cleans_up_physics_body` (whose failure message is literally "MEMORY LEAK!") exists to prevent.
+Why observers instead of a "sync orphaned handles" system? A poller would burn iterations every tick and, worse, would leave bodies alive for up to a tick after their entity vanished, during which their handles could still be addressed. Event-driven cleanup closes that window completely. What breaks without the observers: every `despawn()` leaks a C++ body until the world is dropped. That is the exact scenario `test_despawn_cleans_up_physics_body` (whose failure message is literally "MEMORY LEAK!") exists to prevent.
 
 ---
 
 ## Where to next
 
-- [Testing Strategy](Testing-Strategy) — the end-to-end tests that pin this pipeline.
-- [Physics Concepts](Physics-Concepts) — fixed timestep, sleeping bodies, what `step` actually does.
-- [Coordinate Systems](Coordinate-Systems-and-Hierarchies) — the full math behind the child-entity branch.
+- [Testing Strategy](Testing-Strategy): the end-to-end tests that pin this pipeline.
+- [Physics Concepts](Physics-Concepts): fixed timestep, sleeping bodies, what `step` actually does.
+- [Coordinate Systems](Coordinate-Systems-and-Hierarchies): the full math behind the child-entity branch.
