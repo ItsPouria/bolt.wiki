@@ -6,11 +6,11 @@ Welcome to the **Bolt** project! Bolt is a high-performance [Jolt Physics](https
 
 ## 📁 Workspace Structure
 
-The repository is structured as a Cargo workspace with three primary crates:
+The repository is structured as a Cargo workspace with three crates:
 
-- **`bolt-core`**: Designed to be the engine-agnostic core physics abstractions and Jolt wrapper types. Currently, it acts as a foundational scaffold.
-- **`bolt-bevy`**: The Bevy ECS integration. It includes the `BoltPlugin`, components (like `RigidBody` and `Collider`), resources, and the synchronization systems required to bridge Jolt and Bevy seamlessly.
-- **`bolt-examples`**: Contains interactive and visual example applications (such as the 3D Hello World physics simulation) to demonstrate the engine's capabilities.
+- **`bolt-core`**: The engine-agnostic Jolt physics runtime — world lifecycle, body management, collision layers, and shape construction. It has **zero Bevy dependencies** and can be used standalone with any ECS or renderer (see the headless benchmark, `bolt-examples/src/bin/headless_bench.rs`).
+- **`bolt-bevy`**: The Bevy ECS integration — a thin translator that converts Bevy components (`RigidBody`, `Collider`) into `bolt-core`'s vocabulary and delegates. It provides the `BoltPlugin`, the `PhysicsWorld` resource, and the synchronization systems that bridge Jolt and Bevy.
+- **`bolt-examples`**: Interactive and visual example applications (such as the 3D Hello World physics simulation) plus the headless physics benchmark.
 
 ## 🛠️ Prerequisites & Toolchain
 
@@ -18,7 +18,7 @@ Bolt heavily relies on C++ bindings (`joltc-sys`) to interface with the native J
 
 ### 1. Rust Toolchain
 You need a 2024 edition compatible Rust toolchain.
-- Use `nightly` or a stable version $\ge$ `1.85`.
+- Stable ≥ `1.95` (see the README's Prerequisites).
 
 ### 2. C++ Compiler & Standard Library
 Because Jolt is written in C++, a compatible compiler is required during the build step:
@@ -34,12 +34,21 @@ Once your toolchain is set up, you can verify your environment by running the te
 # Run all tests across the entire workspace
 cargo test --workspace
 
-# Or specifically test the Bevy integration
+# Or specifically test the Bevy integration's unit tests
 cargo test -p bolt-bevy --lib
+
+# Or run one crate's public-boundary contract suite (bolt-core handles)
+cargo test -p bolt-core --test handles
 ```
 
-To run a visual example:
+To run a visual example, always use `--release` — debug builds of Bevy are 10–50× slower and will lie to you about performance:
 
 ```bash
-cargo run --bin hello_world -p bolt-examples
+cargo run --release -p bolt-examples --bin hello_world
+```
+
+For a renderer-free performance check, the headless benchmark drives `bolt-core` directly:
+
+```bash
+cargo run --release -p bolt-examples --bin headless_bench -- 1000 1
 ```
