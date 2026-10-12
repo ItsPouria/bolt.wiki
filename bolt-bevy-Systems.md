@@ -105,7 +105,7 @@ if let Some(id) = body_id {
 }
 ```
 
-On success: `JoltBody` inserted (the entity↔body link), plus [`StaticMarker`](bolt-bevy-Components) for statics. On failure (invalid collider dims, world at capacity): log, then *strip the physics components* — so the entity doesn't retry spawning every tick forever (`Added` would re-fire on re-add, but leaving the broken pair in place means the `Without<JoltBody>` query matches every single tick and logs forever). There's a unit test (`test_spawn_physics_bodies_failure`) pinning that a negative-extents entity ends up with no `JoltBody`.
+On success: `JoltBody` inserted (the entity↔body link), plus [`StaticMarker`](bolt-bevy-Components) for statics. On failure (invalid collider dims, world at capacity): log, then *strip the physics components* — a `RigidBody`/`Collider` pair that silently has no body behind it would be confusing at best, and removing them also resets the lifecycle: if user code re-adds the components later, `Added` fires again and the spawn is deliberately retried. There's a unit test (`test_spawn_physics_bodies_failure`) pinning that a negative-extents entity ends up with no `JoltBody`.
 
 **The flush barrier.** The `JoltBody` insertions are queued `Commands` — they don't exist yet. The [plugin](bolt-bevy-Wrapper-and-Plugin) schedules Bevy's built-in `ApplyDeferred` system immediately after `PhysicsSet::Spawn`:
 
