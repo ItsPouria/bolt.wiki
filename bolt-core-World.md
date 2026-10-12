@@ -149,7 +149,7 @@ Five fields, three of which need real explanation because they are `unsafe`-adja
 
 1. destroy all bodies → 2. drop `physics_system` → 3. delete `job_system` → 4. delete `temp_allocator`
 
-Jolt's C++ `PhysicsSystem` internally references the job system and temp allocator *during its own shutdown*. If Rust's implicit field drop ran first on some field, or ran the physics system *after* its allocator was deleted, shutdown would call into freed C++ memory — undefined behavior, potentially far from the actual bug. So the struct opts the biggest field out of implicit dropping and [`Drop::drop`](#10-drop-teardown-ordering) runs the sequence explicitly.
+Jolt's C++ `PhysicsSystem` internally references the job system and temp allocator *during its own shutdown*. If Rust's implicit field drop ran first on some field, or ran the physics system *after* its allocator was deleted, shutdown would call into freed C++ memory — undefined behavior, potentially far from the actual bug. So the struct opts the biggest field out of implicit dropping and [`Drop::drop`](#12-drop--teardown-ordering-is-load-bearing) runs the sequence explicitly.
 
 ### `NonNull<...>` pointers
 
@@ -315,6 +315,7 @@ pub fn set_gravity(&mut self, gravity: Vec3) {
     // SAFETY: `physics_system.raw()` returns a valid pointer to the initialized
     // JPC_PhysicsSystem. The JPC_Vec3 struct is correctly initialized with padding.
     unsafe {
+        let raw_physics_system = self.physics_system.raw();
         let gravity_vec = JPC_Vec3 {
             x: gravity.x,
             y: gravity.y,
