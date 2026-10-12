@@ -102,7 +102,7 @@ pub struct BodySpawn {
 
 **Design decision:** this struct exists instead of a 9-argument `spawn_body(position, rotation, shape, …)` function. A **parameter object** — a struct that bundles a function's arguments — has three advantages here:
 
-- Named fields can't be silently swapped. With nine loose parameters, accidentally passing `angular_velocity` where `linear_velocity` belongs compiles fine andsimulates wrong for weeks.
+- Named fields can't be silently swapped. With nine loose parameters, accidentally passing `angular_velocity` where `linear_velocity` belongs compiles fine and simulates wrong for weeks.
 - Geometry arrives **fully baked**: the doc comment requires "geometry fully baked (entity scale applied by the caller)" and "expressed in world space." `bolt-core` never sees a transform or a scale — whoever builds the `BodySpawn` has already multiplied everything out (bolt-bevy does this in [`Collider::to_spec`](bolt-bevy-Components)).
 - Adding a field later (say, friction override) doesn't change any call site that uses struct-update syntax.
 
