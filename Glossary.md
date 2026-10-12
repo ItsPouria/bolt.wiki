@@ -12,7 +12,7 @@ Bevy's built-in system that forces all queued `Commands` (component inserts, spa
 
 ### Archetype
 
-Bevy's internal storage grouping: all entities with the same *set* of component types live together in one archetype. *Why you care:* query filters like `Without<StaticMarker>` exclude entire archetypes from iteration rather than testing entities one by one — this is why the [StaticMarker](bolt-bevy-Components) filter costs approximately nothing.
+Bevy's internal storage grouping: all entities with the same *set* of component types live together in one archetype. *Why you care:* query filters like `Without<StaticMarker>` exclude entire archetypes from iteration rather than testing entities one by one; this is why the [StaticMarker](bolt-bevy-Components) filter costs approximately nothing.
 
 ### Anti-corruption layer
 
@@ -28,7 +28,7 @@ Bolt's unforgeable address to a physics body: a newtype with a private field wra
 
 ### Broadphase
 
-The cheap, coarse pass of a physics step that answers "which pairs of bodies *might* be touching?" using bounding volumes in a spatial tree. See [Physics Concepts](Physics-Concepts). *What breaks without it:* N²/2 exact shape tests per step — ~50 million at 10,000 bodies.
+The cheap, coarse pass of a physics step that answers "which pairs of bodies *might* be touching?" using bounding volumes in a spatial tree. See [Physics Concepts](Physics-Concepts). *What breaks without it:* N²/2 exact shape tests per step, ~50 million at 10,000 bodies.
 
 ### CCD (Continuous Collision Detection)
 
@@ -56,11 +56,11 @@ A small rounding Jolt applies to box/cylinder edges (Bolt hardcodes 0.05 m) that
 
 ### Dense table
 
-An array indexed directly by ID with no hashing or gaps bookkeeping — slot `i` is at memory offset `i × size`. The [slot tables](bolt-core-World) are dense: validation is one masked compare on contiguous memory. Contrast the rejected `HashMap`, where every lookup is a hash and the memory is scattered.
+An array indexed directly by ID with no hashing or gaps bookkeeping: slot `i` is at memory offset `i × size`. The [slot tables](bolt-core-World) are dense: validation is one masked compare on contiguous memory. Contrast the rejected `HashMap`, where every lookup is a hash and the memory is scattered.
 
 ### `#[derive(Resource)]`
 
-The Bevy attribute that makes a type storable in the ECS world, reachable from systems as `Res<T>`/`ResMut<T>`. Bolt's `PhysicsWorld` and `Gravity` are resources ([why](bolt-bevy-Wrapper-and-Plugin)). *What breaks without it:* there would be nowhere global to *put* the simulation — systems couldn't share it.
+The Bevy attribute that makes a type storable in the ECS world, reachable from systems as `Res<T>`/`ResMut<T>`. Bolt's `PhysicsWorld` and `Gravity` are resources ([why](bolt-bevy-Wrapper-and-Plugin)). *What breaks without it:* there would be nowhere global to *put* the simulation; systems couldn't share it.
 
 ### `#[reflect(Component)]` / reflection
 
@@ -68,7 +68,7 @@ Registers a type with Bevy's runtime type-metadata system so tools (scene serial
 
 ### Escape hatch
 
-A deliberate, documented hole in an abstraction. `PhysicsWorld::physics_system()` returns the raw Jolt system so you can reach unwrapped capabilities (contact listeners, constraints) — with the explicit caveat that *you* skip Bolt's validation. See [The Physics World](bolt-core-World).
+A deliberate, documented hole in an abstraction. `PhysicsWorld::physics_system()` returns the raw Jolt system so you can reach unwrapped capabilities (contact listeners, constraints), with the explicit caveat that *you* skip Bolt's validation. See [The Physics World](bolt-core-World).
 
 ### ECS (Entity Component System)
 
@@ -76,11 +76,11 @@ Bevy's architecture: *entities* are IDs, *components* are plain data attached to
 
 ### FFI (Foreign Function Interface)
 
-The boundary where Rust calls into another language — here, C++ (Jolt) via the `joltc-sys` bindings. Every `unsafe` block touching a `JPC_*` symbol is an FFI call. *What breaks without care:* mismatched struct layouts, leaked C++ allocations, use-after-free across the boundary — which is why each call site has a [SAFETY comment](#safety-comment).
+The boundary where Rust calls into another language: here, C++ (Jolt) via the `joltc-sys` bindings. Every `unsafe` block touching a `JPC_*` symbol is an FFI call. *What breaks without care:* mismatched struct layouts, leaked C++ allocations, use-after-free across the boundary, which is why each call site has a [SAFETY comment](#safety-comment).
 
 ### Fixed timestep / `FixedUpdate`
 
-Running physics at a constant `delta_time` (Bevy's `FixedUpdate` schedule, 64 Hz default), regardless of frame rate. Slow frames run *more* steps (up to a catch-up limit) instead of longer ones. See [Physics Concepts](Physics-Concepts). *What breaks without it:* variable dt makes the integrator unstable — stacked bodies explode on frame drops.
+Running physics at a constant `delta_time` (Bevy's `FixedUpdate` schedule, 64 Hz default), regardless of frame rate. Slow frames run *more* steps (up to a catch-up limit) instead of longer ones. See [Physics Concepts](Physics-Concepts). *What breaks without it:* variable dt makes the integrator unstable: stacked bodies explode on frame drops.
 
 ### FromWorld
 
@@ -120,11 +120,11 @@ Small integer tags used as collision pre-filters: *object layers* tag bodies ("s
 
 ### llvmpipe / lavapipe
 
-Mesa's CPU rasterizers. Their appearance in a Bevy `AdapterInfo` log means you're rendering on the CPU — the [WSL case study](Debugging-Performance-WSL)'s original villain.
+Mesa's CPU rasterizers. Their appearance in a Bevy `AdapterInfo` log means you're rendering on the CPU, the [WSL case study](Debugging-Performance-WSL)'s original villain.
 
 ### ManuallyDrop
 
-A std wrapper that suppresses a value's automatic destructor, making *you* responsible for dropping it at a precise point. `PhysicsWorld.physics_system` is `ManuallyDrop` because teardown order is load-bearing: the system must die after all bodies but *before* its allocator and job system ([drop walkthrough](bolt-core-World)). *What breaks without it:* implicit field-drop order could destroy the system after its dependencies — use-after-free during shutdown.
+A std wrapper that suppresses a value's automatic destructor, making *you* responsible for dropping it at a precise point. `PhysicsWorld.physics_system` is `ManuallyDrop` because teardown order is load-bearing: the system must die after all bodies but *before* its allocator and job system ([drop walkthrough](bolt-core-World)). *What breaks without it:* implicit field-drop order could destroy the system after its dependencies: use-after-free during shutdown.
 
 ### Marker component
 
@@ -152,7 +152,7 @@ Bevy's event-driven callback that runs *when an event fires* (e.g. `On<Remove<Jo
 
 ### Out-pointer
 
-A pointer passed *into* a C function as a "return slot" it fills in — e.g. `JPC_BoxShapeSettings_Create(&settings, &mut shape, &mut err)`. Used throughout the [shape factory](bolt-core-Shapes-and-Layers).
+A pointer passed *into* a C function as a "return slot" it fills in; e.g. `JPC_BoxShapeSettings_Create(&settings, &mut shape, &mut err)`. Used throughout the [shape factory](bolt-core-Shapes-and-Layers).
 
 ### Parameter object
 
@@ -172,15 +172,15 @@ Bevy's mechanism for auto-inserting companion components: adding `RigidBody` aut
 
 ### SAFETY comment
 
-The mandatory plain-language justification above every `unsafe` block: which invariant makes it actually safe. Rust doesn't require it to compile — Bolt's CI/clippy policy (`undocumented_unsafe_blocks`) requires it to merge, and this wiki explains the interesting ones ([world](bolt-core-World), [shapes](bolt-core-Shapes-and-Layers)). *Why it matters:* `unsafe` is only as safe as an argument someone can check; the comment *is* the argument.
+The mandatory plain-language justification above every `unsafe` block: which invariant makes it actually safe. Rust doesn't require it to compile, but Bolt's CI/clippy policy (`undocumented_unsafe_blocks`) requires it to merge, and this wiki explains the interesting ones ([world](bolt-core-World), [shapes](bolt-core-Shapes-and-Layers)). *Why it matters:* `unsafe` is only as safe as an argument someone can check; the comment *is* the argument.
 
 ### Send / Sync
 
-Rust's auto traits marking a type as movable between threads (`Send`) / shareable by reference across threads (`Sync`). Types holding raw pointers don't get them automatically — `PhysicsWorld` declares them with `unsafe impl` plus a two-line proof (mutation only via `&mut self`; Jolt internally mutexed) ([full argument](bolt-core-World)). *What breaks without them:* `PhysicsWorld` couldn't be a Bevy resource at all.
+Rust's auto traits marking a type as movable between threads (`Send`) / shareable by reference across threads (`Sync`). Types holding raw pointers don't get them automatically; `PhysicsWorld` declares them with `unsafe impl` plus a two-line proof (mutation only via `&mut self`; Jolt internally mutexed) ([full argument](bolt-core-World)). *What breaks without them:* `PhysicsWorld` couldn't be a Bevy resource at all.
 
 ### Sleeping body
 
-A body whose velocity has stayed low long enough that Jolt stops simulating it (it still collides — awake bodies wake it on contact). See [Physics Concepts](Physics-Concepts).
+A body whose velocity has stayed low long enough that Jolt stops simulating it (it still collides; awake bodies wake it on contact). See [Physics Concepts](Physics-Concepts).
 
 ### Slot table
 
@@ -208,12 +208,12 @@ A 64-bit opaque payload stored inside each Jolt body (via [`BodySpawn`](bolt-cor
 
 ### wgpu / Dozen (`dzn`)
 
-**wgpu** is Bevy's graphics backend; **Dozen** is Mesa's D3D12→Vulkan driver that exposes a real GPU inside WSL. wgpu hides non-conformant adapters by default, which hid Dozen — the second act of the [WSL case study](Debugging-Performance-WSL).
+**wgpu** is Bevy's graphics backend; **Dozen** is Mesa's D3D12→Vulkan driver that exposes a real GPU inside WSL. wgpu hides non-conformant adapters by default, which hid Dozen, the second act of the [WSL case study](Debugging-Performance-WSL).
 
 ### White-box test
 
-A test compiled inside the crate, able to see private fields — used where black-box tests *can't* express the scenario (Bolt's unit tests forge handles through `BodyHandle`'s private field). The division of labor: [Testing Strategy](Testing-Strategy).
+A test compiled inside the crate, able to see private fields; used where black-box tests *can't* express the scenario (Bolt's unit tests forge handles through `BodyHandle`'s private field). The division of labor: [Testing Strategy](Testing-Strategy).
 
 ---
 
-*Missing something? Every page links its jargon back here on first use — if a page used a term you had to look up elsewhere, it belongs in this list.*
+*Missing something? Every page links its jargon back here on first use; if a page used a term you had to look up elsewhere, it belongs in this list.*
