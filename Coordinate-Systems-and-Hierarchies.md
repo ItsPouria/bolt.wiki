@@ -82,8 +82,10 @@ $$\mathbf{M}_{\text{child}}^{\text{local}} = (\mathbf{M}_{\text{parent}}^{\text{
 
 Bolt implements two-way coordinate translation in `bolt-bevy/src/systems.rs`:
 
+> **Note (0.2.0):** the code below reflects the current API. Bodies are addressed by opaque `BodyHandle`s (wrapped in the `JoltBody` component), collider scale is baked into the shape at spawn from the entity's *global* transform, and the physics world is a thin Bevy resource delegating to `bolt-core`. The math hasn't changed — only the plumbing around it.
+
 ### Phase 1: Spawning Physics Bodies in World Space
-When a new entity with a `RigidBody` is spawned, Bolt extracts its true world-space coordinates:
+When a new entity with a `RigidBody` or `Collider` is spawned, Bolt computes its true world-space transform on demand with Bevy's `TransformHelper` (so children inherit their parents' positioning), bakes the global scale into the collider, and spawns the body:
 
 ```rust
 // bolt-bevy/src/systems.rs
@@ -93,72 +95,131 @@ pub fn spawn_physics_bodies(
     query: Query<
         (
             Entity,
-            &Transform,
-            Option<&GlobalTransform>,
             &RigidBody,
             &Collider,
+            Option<&LinearVelocity>,
+            Option<&AngularVelocity>,
+            Option<&crate::components::ContinuousCollision>,
         ),
-        Added<RigidBody>,
+        (Or<(Added<RigidBody>, Added<Collider>)>, Without<JoltBody>),
     >,
+    transform_helper: bevy::transform::helper::TransformHelper,
     mut physics_world: ResMut<PhysicsWorld>,
 ) {
-    for (entity, transform, global_transform, rigidbody, collider) in query.iter() {
-        // Prefer Bevy's propagated world transform; fall back to local Transform if not yet computed
-        let (position, rotation) = if let Some(global) = global_transform {
-            (global.translation(), global.rotation())
-        } else {
-            (transform.translation, transform.rotation)
-        };
+    for (entity, rigidbody, collider, linear_velocity, angular_velocity, ccd) in query.iter() {
+        let global = transform_helper
+            .compute_global_transform(entity)
+            .unwrap_or(GlobalTransform::IDENTITY);
+        let (scale, rotation, position) = global.to_scale_rotation_translation();
 
-        let body_id = match collider {
-            Collider::Box { half_extents } => {
-                physics_world.spawn_box(entity, *half_extents, position, rotation, rigidbody)
-            }
-        };
+        let lin_vel = linear_velocity.map(|v| **v).unwrap_or(Vec3::ZERO);
+        let ang_vel = angular_velocity.map(|v| **v).unwrap_or(Vec3::ZERO);
+
+        let body_id = physics_world.spawn_body(
+            entity,
+            collider,
+            scale,
+            (position, rotation),
+            rigidbody,
+            lin_vel,
+            ang_vel,
+            ccd.is_some(),
+        );
 
         if let Some(id) = body_id {
-            commands.entity(entity).insert(JoltBody(id));
+            let mut entity_cmds = commands.entity(entity);
+            entity_cmds.insert(JoltBody(id));
+            if *rigidbody == RigidBody::Static {
+                entity_cmds.insert(crate::components::StaticMarker);
+            }
         } else {
             error!("Failed to spawn physics body for entity {:?}", entity);
+            commands
+                .entity(entity)
+                .remove::<RigidBody>()
+                .remove::<Collider>();
         }
     }
 }
 ```
 
+The world-space `position`/`rotation` go straight into the [`BodySpawn`](bolt-core-World) parameter object; the global `scale` is multiplied into the collider dimensions by `Collider::to_spec` — `bolt-core` never sees a transform, only final baked geometry.
+
 ---
 
 ### Phase 2: Synchronizing Transforms Back to Bevy (`sync_transforms`)
-After Jolt advances time during `FixedUpdate`, Bolt writes Jolt's results back to Bevy:
+After Jolt advances time during `FixedUpdate`, Bolt writes Jolt's results back to Bevy. The hierarchy branch below is the inverse-affine trick; the full system also epsilon-guards every write (to avoid dirtying unchanged bodies) and syncs velocities with change detection bypassed:
 
 ```rust
 // bolt-bevy/src/systems.rs
 #[allow(clippy::type_complexity)]
+#[allow(clippy::collapsible_if)]
 pub fn sync_transforms(
-    mut query: Query<(&mut Transform, Option<&ChildOf>, &JoltBody), With<RigidBody>>,
+    mut query: Query<
+        (
+            &mut Transform,
+            Option<&ChildOf>,
+            &JoltBody,
+            Option<&mut LinearVelocity>,
+            Option<&mut AngularVelocity>,
+        ),
+        (With<RigidBody>, Without<StaticMarker>),
+    >,
     parents: Query<&GlobalTransform>,
     physics_world: Res<PhysicsWorld>,
 ) {
-    for (mut transform, child_of, body) in query.iter_mut() {
+    for (mut transform, child_of, body, lin_vel, ang_vel) in query.iter_mut() {
         if let Some((world_pos, world_rot)) = physics_world.get_transform(body.0) {
-            // Case A: Entity has a parent -> Inverse Transform into Parent Space
+            const POS_EPSILON_SQ: f32 = 1e-6;
+            const ROT_EPSILON: f32 = 1e-5;
+
             if let Some(parent_global) = child_of.and_then(|c| parents.get(c.parent()).ok()) {
                 let world_affine = Affine3A::from_rotation_translation(world_rot, world_pos);
                 let local_affine = parent_global.affine().inverse() * world_affine;
                 let (_, local_rotation, local_translation) =
                     local_affine.to_scale_rotation_translation();
 
-                transform.translation = local_translation;
-                transform.rotation = local_rotation;
-                continue;
+                if transform.translation.distance_squared(local_translation) > POS_EPSILON_SQ
+                    || (1.0 - transform.rotation.dot(local_rotation).abs()) > ROT_EPSILON
+                {
+                    transform.translation = local_translation;
+                    transform.rotation = local_rotation;
+                }
+            } else {
+                if transform.translation.distance_squared(world_pos) > POS_EPSILON_SQ
+                    || (1.0 - transform.rotation.dot(world_rot).abs()) > ROT_EPSILON
+                {
+                    transform.translation = world_pos;
+                    transform.rotation = world_rot;
+                }
             }
 
-            // Case B: Root Entity -> Local space is already World space
-            transform.translation = world_pos;
-            transform.rotation = world_rot;
+            if let Some(mut velocity) = lin_vel {
+                if let Some(jolt_vel) = physics_world.get_linear_velocity(body.0) {
+                    if velocity.0 != jolt_vel {
+                        velocity.bypass_change_detection().0 = jolt_vel;
+                    }
+                }
+            }
+
+            if let Some(mut velocity) = ang_vel {
+                if let Some(jolt_vel) = physics_world.get_angular_velocity(body.0) {
+                    if velocity.0 != jolt_vel {
+                        velocity.bypass_change_detection().0 = jolt_vel;
+                    }
+                }
+            }
         }
     }
 }
 ```
+
+Details worth noticing:
+
+- `body.0` is the entity's opaque [`BodyHandle`](bolt-core-World) (inside the `JoltBody` component) — the world validates it on every call, so a despawned entity's handle returns `None` rather than touching a recycled body.
+- Statics are excluded by `Without<StaticMarker>` — their transforms never sync, so user repositioning of scenery isn't clobbered.
+- The write-back skips sub-epsilon changes, so resting (sleeping) bodies don't generate change-detection noise every tick.
+- The velocity write-back uses `bypass_change_detection()` so physics-produced velocities don't masquerade as user edits ([full pipeline](bolt-bevy-Systems)).
 
 ---
 
@@ -173,3 +234,5 @@ Bolt includes integration tests in `bolt-bevy/tests/physics_loop.rs` to guarante
    - Spawns a dynamic child attached to a static parent.
    - Lets gravity pull the child down.
    - Asserts that `sync_transforms` computes a negative local $Y$ offset relative to the parent, preventing double-transformation drift.
+
+See [Testing Strategy](Testing-Strategy) for the full test tiers, and [Systems](bolt-bevy-Systems) for the pipeline these tests exercise.
