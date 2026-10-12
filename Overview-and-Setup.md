@@ -8,8 +8,8 @@ Welcome to the **Bolt** project! Bolt is a high-performance [Jolt Physics](https
 
 The repository is structured as a Cargo workspace with three crates:
 
-- **`bolt-core`**: The engine-agnostic Jolt physics runtime — world lifecycle, body management, collision layers, and shape construction. It has **zero Bevy dependencies** and can be used standalone with any ECS or renderer (see the headless benchmark, `bolt-examples/src/bin/headless_bench.rs`).
-- **`bolt-bevy`**: The Bevy ECS integration — a thin translator that converts Bevy components (`RigidBody`, `Collider`) into `bolt-core`'s vocabulary and delegates. It provides the `BoltPlugin`, the `PhysicsWorld` resource, and the synchronization systems that bridge Jolt and Bevy.
+- **`bolt-core`**: The engine-agnostic Jolt physics runtime, covering world lifecycle, body management, collision layers, and shape construction. It has **zero Bevy dependencies** and can be used standalone with any ECS or renderer (see the headless benchmark, `bolt-examples/src/bin/headless_bench.rs`).
+- **`bolt-bevy`**: The Bevy ECS integration, a thin translator that converts Bevy components (`RigidBody`, `Collider`) into `bolt-core`'s vocabulary and delegates. It provides the `BoltPlugin`, the `PhysicsWorld` resource, and the synchronization systems that bridge Jolt and Bevy.
 - **`bolt-examples`**: Interactive and visual example applications (such as the 3D Hello World physics simulation) plus the headless physics benchmark.
 
 ## 🛠️ Prerequisites & Toolchain
@@ -41,7 +41,7 @@ cargo test -p bolt-bevy --lib
 cargo test -p bolt-core --test handles
 ```
 
-To run a visual example, always use `--release` — debug builds of Bevy are 10–50× slower and will lie to you about performance:
+To run a visual example, always use `--release`. Debug builds of Bevy are 10–50× slower and will lie to you about performance:
 
 ```bash
 cargo run --release -p bolt-examples --bin hello_world
