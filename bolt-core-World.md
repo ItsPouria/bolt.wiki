@@ -115,7 +115,7 @@ pub struct BodySpawn {
 pub struct BodyHandle(BodyId);
 ```
 
-That's the entire type. The tuple field is *private* (no `pub`), which makes this an instance of the **newtype pattern** used to create an **opaque type**: from outside the crate, `BodyHandle` is a thing you can copy, store, compare, and hash, but never construct. There is no `BodyHandle::new`, no public field, no `From<u32>`. The only source of a real handle is `spawn_body`.
+That's the entire type. The tuple field is *private* (no `pub`), which makes this an instance of the **newtype pattern** used to create an **opaque type**: from outside the crate, `BodyHandle` is a thing you can copy, store, compare, and hash, but never construct. There is no `BodyHandle::new`, no public field, no `From<u32>`. The only sources of a real handle are `spawn_body` and the closest-hit report of [`ray_cast`](#11-the-crud-methods), which mints one from the hit's raw ID and validates it through the same slot table.
 
 **Design decision:** before 0.2.0, the public API passed raw `rolt::BodyId` values. That meant any `u32`-shaped guess could be handed to the world, and the world would obey. The spec (issue #2, §2.1) called this a soundness hole: forging an ID isn't just a wrong answer, it can address a body the caller has no business touching. The newtype closes the hole *at the type level*: forging is now unrepresentable in external code, and the in-crate tests that need to forge handles for white-box testing do so via the private field, which is invisible to outside crates.
 
@@ -255,7 +255,7 @@ Steps, in order:
 
 ## 8. Raw Access: the Private `body_interface` Helper (and the Hatch That's Gone)
 
-There is no escape hatch here anymore — and that is a decision. `PhysicsWorld` once exposed a public `physics_system()` getter handing you a `&rolt::PhysicsSystem`, the deliberate door to capabilities `bolt-core` did not yet wrap (narrow-phase queries, contact listeners, constraints). It was removed in the [issue #3](https://github.com/ItsPouria/bolt/issues/3) soundness work ([Architecture](Architecture) has the full story): `rolt` exposes mutators as safe `&self` methods, so through the getter safe code could mutate or destroy Jolt state behind the [slot table](#6-is_valid-and-the-slot-table)'s back. **No public escape hatch remains in either crate** — bolt-bevy's passthrough went first, core's getter followed. Future raw-ish capabilities (raycasts, contact listeners) will arrive as *validated* `PhysicsWorld` methods instead; [`user_data`](#11-the-crud-methods) is the first.
+There is no escape hatch here anymore — and that is a decision. `PhysicsWorld` once exposed a public `physics_system()` getter handing you a `&rolt::PhysicsSystem`, the deliberate door to capabilities `bolt-core` did not yet wrap (narrow-phase queries, contact listeners, constraints). It was removed in the [issue #3](https://github.com/ItsPouria/bolt/issues/3) soundness work ([Architecture](Architecture) has the full story): `rolt` exposes mutators as safe `&self` methods, so through the getter safe code could mutate or destroy Jolt state behind the [slot table](#6-is_valid-and-the-slot-table)'s back. **No public escape hatch remains in either crate** — bolt-bevy's passthrough went first, core's getter followed. Future raw-ish capabilities (contact listeners, richer queries) will arrive as *validated* `PhysicsWorld` methods instead; [`user_data`](#11-the-crud-methods) was the first, and [`ray_cast`](#11-the-crud-methods) — the crate's first path to Jolt state with no `unsafe` block at all — is the second.
 
 What remains is the private helper every method funnels through:
 
@@ -446,6 +446,7 @@ The full method set:
 | `get_linear_velocity` | `(&self, BodyHandle) -> Option<Vec3>` | `None` |
 | `get_angular_velocity` | `(&self, BodyHandle) -> Option<Vec3>` | `None` |
 | `user_data` | `(&self, BodyHandle) -> Option<u64>` | `None` |
+| `ray_cast` | `(&self, Vec3, Vec3) -> Option<RayHit>` | `None` (no handle input: miss, invalid input, or hit that fails slot-table validation) |
 | `set_position_and_rotation` | `(&mut self, BodyHandle, Vec3, Quat)` | no-op (wakes the body: passes `JPC_ACTIVATION_ACTIVATE`) |
 | `set_linear_velocity` | `(&mut self, BodyHandle, Vec3)` | no-op |
 | `set_angular_velocity` | `(&mut self, BodyHandle, Vec3)` | no-op |
@@ -479,6 +480,35 @@ pub fn destroy_body(&mut self, handle: BodyHandle) -> bool {
 ```
 
 Remove (detaches from the simulation) then destroy (frees the C++ body), then the crucial last step: the slot is reset to `INVALID_BODY_ID`. From this instant, the handle in your hand is **stale**: its generation no longer matches anything, and every future call rejects it. A double `destroy_body` returns `true` then `false` (contract-tested).
+
+### `ray_cast` and `RayHit`: the query that starts without a handle
+
+Every method above answers a question about a body you already hold. `ray_cast` is the other kind of question — *"what's out there?"* — and it deliberately breaks the CRUD template: no handle input, no `IsAdded` re-check, and no `unsafe` block.
+
+```rust
+pub fn ray_cast(&self, origin: Vec3, direction: Vec3) -> Option<RayHit>
+```
+
+The ray is a segment from `origin` along `direction`, and **the magnitude of `direction` is the ray's maximum distance**: a normalized direction casts a 1-meter ray. To probe 10 m along a unit vector `dir`, pass `dir * 10.0`. The query returns the **single closest** body the segment intersects — Jolt walks its broadphase trees, tests the surviving candidates exactly, and keeps the smallest fraction, pruning everything farther as it goes. Bodies beyond the ray's length are never reported.
+
+The `RayHit` struct (declared in this file, just after `BodyHandle`) carries four fields, all prepared before you see them:
+
+```rust
+pub struct RayHit {
+    pub body: BodyHandle,   // minted from the hit's raw ID and slot-table-validated
+    pub user_data: u64,     // the payload the body was spawned with
+    pub hit_point: Vec3,    // computed for you: origin + fraction * direction
+    pub fraction: f32,      // 0.0 at the origin, 1.0 at the ray's far end
+}
+```
+
+- **`fraction` is a parameter of the ray, not a distance in meters.** Multiply it by the direction's magnitude to get meters traveled; `hit_point` is the product of exactly that arithmetic, computed by the world so callers don't repeat it.
+- **The hit's body ID is untrusted input.** Jolt reports a raw body ID, and the [unforgeability rule](#4-bodyhandle-the-unforgeable-address) applies to query hits exactly as it does to spawn returns: the world mints a `BodyHandle` and runs it through the same [`is_valid`](#6-is_valid-and-the-slot-table) check before handing it out. A hit that fails validation (defensively) becomes `None` — never a forged handle.
+- **`user_data`** comes back through the same public [`user_data`](#11-the-crud-methods) getter every other query uses — which is how bolt-bevy maps a hit back to its entity (`Entity::from_bits(hit.user_data)`).
+
+`None` means: a miss, a ray too short to reach the nearest hit, a non-finite origin or direction, a zero-length direction (all input problems, rejected up front before Jolt is touched), or the defensive validation failure above. The query is read-only (`&self`): it wakes nothing and advances nothing.
+
+One distinction worth underlining: **this is the crate's first fully-safe path to Jolt state — no `unsafe` block anywhere in the method.** Everything else funnels through the private [`body_interface`](#8-raw-access-the-private-body_interface-helper-and-the-hatch-thats-gone) helper; `ray_cast` instead goes through rolt's checked `NarrowPhaseQuery` wrapper, which puts the safety argument in reviewed binding code rather than a hand-written SAFETY comment. What today's API deliberately does *not* offer: surface normals, layer filtering, or collecting all hits — those are tracked in [issue #9](https://github.com/ItsPouria/bolt/issues/9), not promised here.
 
 ---
 
@@ -556,7 +586,7 @@ The practical consequence: `PhysicsWorld` works as a `Res<PhysicsWorld>` / `ResM
 
 The world's test suite lives in two places, and the split is deliberate ([full story](Testing-Strategy)):
 
-- **In-crate unit tests** (bottom of `world.rs`) are *white-box*: they construct `BodyHandle` values directly through the private field, forging raw IDs to prove that invalid, unallocated, and **stale-generation** handles are rejected. The staleness test literally adds `1 << 23` to a destroyed body's raw ID, bumping the generation while keeping the index. A newer set of tripwires pins Jolt's *real* behavior where forging can't reach it: one spawns → destroys → spawns again to prove a **recycled slot** rejects its original handle; one demands **64 unique handles** from 64 spawns; one drops a world holding a **static, a kinematic, and a dynamic** body cleanly; and one clamps a **zero or negative substep count** to a single collision step instead of tripping a Jolt assert. The user-data test round-trips the payload through the public [`user_data`](#11-the-crud-methods) getter — and asserts `None` once the body is destroyed.
+- **In-crate unit tests** (bottom of `world.rs`) are *white-box*: they construct `BodyHandle` values directly through the private field, forging raw IDs to prove that invalid, unallocated, and **stale-generation** handles are rejected. The staleness test literally adds `1 << 23` to a destroyed body's raw ID, bumping the generation while keeping the index. A newer set of tripwires pins Jolt's *real* behavior where forging can't reach it: one spawns → destroys → spawns again to prove a **recycled slot** rejects its original handle; one demands **64 unique handles** from 64 spawns; one drops a world holding a **static, a kinematic, and a dynamic** body cleanly; and one clamps a **zero or negative substep count** to a single collision step instead of tripping a Jolt assert. The user-data test round-trips the payload through the public [`user_data`](#11-the-crud-methods) getter — and asserts `None` once the body is destroyed. The newest additions are the four `ray_cast` tests, pinning the query contract white-box style: among two stacked boxes the **closest** hit wins; a miss and a ray-too-short both return `None` (the direction's magnitude is the ray's maximum distance — one case deliberately casts a normalized direction, the classic 1-meter-ray gotcha); and non-finite or zero-length inputs are rejected as `None` before Jolt is touched. Note what those tests *don't* do: they never call [`step`](#9-step-and-set_gravity). Jolt's broadphase contains a body the moment it is added, so spawn-then-query is legal in the same breath.
 - **`bolt-core/tests/handles.rs`** is a separate crate that can *only* use the public API. It proves the contract from the outside: handles stay valid while their body lives, go dead after destroy, double-destroy reports `false`, `user_data` round-trips through the public API, a world at capacity reports `None` for the spawn rather than panicking, and cross-world handles never corrupt memory.
 
 ---

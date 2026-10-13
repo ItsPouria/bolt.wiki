@@ -116,6 +116,19 @@ Jolt is tuned for **meters, kilograms, seconds**. All Bolt surfaces follow: posi
 
 ---
 
+## 7. Raycasts: asking the world a question
+
+Everything above is about bodies the simulation moves; a **raycast** asks the world a question instead: *starting here, traveling this way — what would I hit first?* A ray is a segment (an origin plus a direction vector), and the answer is a single point of contact. Games use raycasts for line-of-sight tests, laser sights, mouse picking ("what did I click on?"), and ground detection under a character's feet.
+
+Bolt exposes it as [`PhysicsWorld::ray_cast`](bolt-core-World), which returns the **closest** hit — or `None` if the ray misses everything. Two properties do most of the surprising:
+
+- **The direction's length is the ray's length.** The direction is not normalized for you: its magnitude is the maximum distance the ray travels. A normalized direction casts a 1-meter ray; to probe 10 m along a unit vector `dir`, pass `dir * 10.0`.
+- **Hits are reported as a fraction, not a distance.** `fraction` runs from 0.0 at the origin to 1.0 at the ray's far end; multiply it by the direction's magnitude to get meters. The impact point comes computed: `origin + fraction * direction`.
+
+The round trip back to the ECS is the [`user_data`](Glossary) payload doing its job: bolt-bevy stores `entity.to_bits()` in every body it spawns, so the struck entity is `Entity::from_bits(hit.user_data)`. A raycast is read-only — it wakes no one and advances nothing — so it is safe to fire between steps, from any system.
+
+---
+
 ## Where to next
 
 - [The Physics World](bolt-core-World): `step()` and friends at the code level.

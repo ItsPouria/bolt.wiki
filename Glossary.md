@@ -68,7 +68,7 @@ Registers a type with Bevy's runtime type-metadata system so tools (scene serial
 
 ### Escape hatch
 
-A deliberate, documented hole in an abstraction — a *historical* term in Bolt's docs: both hatches (bolt-bevy's `physics_system()` passthrough and bolt-core's getter of the same name) were removed for soundness ([issue #3](https://github.com/ItsPouria/bolt/issues/3)); raw Jolt access let safe code skip [handle validation](bolt-core-World). Unwrapped capabilities now arrive as validated `PhysicsWorld` methods instead — `user_data` is the first.
+A deliberate, documented hole in an abstraction — a *historical* term in Bolt's docs: both hatches (bolt-bevy's `physics_system()` passthrough and bolt-core's getter of the same name) were removed for soundness ([issue #3](https://github.com/ItsPouria/bolt/issues/3)); raw Jolt access let safe code skip [handle validation](bolt-core-World). Unwrapped capabilities now arrive as validated `PhysicsWorld` methods instead — `user_data` was the first, `ray_cast` the second.
 
 ### ECS (Entity Component System)
 
@@ -161,6 +161,10 @@ A struct bundling a function's arguments, replacing a long positional parameter 
 ### `PhysicsWorld`
 
 There are two, by design: `bolt_core::world::PhysicsWorld` (the real engine, [walkthrough](bolt-core-World)) and `bolt_bevy::world::PhysicsWorld` (the `#[derive(Resource)]` wrapper that translates and delegates, [walkthrough](bolt-bevy-Wrapper-and-Plugin)).
+
+### Raycast
+
+A query cast into the world as a ray — an origin plus a direction segment — asking what it hits first. Bolt's [`ray_cast`](bolt-core-World) reports the single **closest** hit: the body as a validated [`BodyHandle`](#bodyhandle), its [`user_data`](#user_data) payload (bolt-bevy maps it back to an entity with `Entity::from_bits`), the computed impact point, and the hit's **fraction** (0.0 at the origin, 1.0 at the ray's far end). Read-only; wakes nothing. See [Physics Concepts](Physics-Concepts). *What breaks without the direction rule:* the direction's magnitude is the ray's **maximum distance**, so a normalized direction casts a 1-meter ray — the classic "my raycast misses everything" bug.
 
 ### Reference counting (shapes)
 

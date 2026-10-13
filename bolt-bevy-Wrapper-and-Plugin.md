@@ -45,7 +45,7 @@ Putting it in `WorldConfig` would bake a per-tick policy into a startup-time str
 
 ### `spawn_body`: the one method that translates
 
-Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `get_transform`, `get/set_linear_velocity`, `get/set_angular_velocity`, `user_data`, `destroy_body`; each just calls `self.0.same_method(...)`). Only `spawn_body` does real work, because it's the only place Bevy data exists:
+Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `get_transform`, `get/set_linear_velocity`, `get/set_angular_velocity`, `user_data`, `ray_cast`, `destroy_body`; each just calls `self.0.same_method(...)`). Only `spawn_body` does real work, because it's the only place Bevy data exists:
 
 ```rust
 #[allow(clippy::too_many_arguments)]
@@ -86,7 +86,25 @@ impl FromWorld for PhysicsWorld {
 
 `FromWorld` is Bevy's trait for "construct me out of the ECS world"; it's what makes `app.init_resource::<PhysicsWorld>()` work when the resource needs other resources to build. The logic: if a `PhysicsConfig` is already inserted (e.g. you added it before the plugin, or `BoltPlugin` inserted its own), use it; otherwise default. This ordering dance is why the plugin inserts config *before* `init_resource::<PhysicsWorld>` (see below).
 
-One deliberate omission: the wrapper has **no** `physics_system()` escape hatch. An earlier version exposed a passthrough returning a `&rolt::PhysicsSystem`; it was removed as a soundness fix ([issue #3](https://github.com/ItsPouria/bolt/issues/3) — [Architecture](Architecture) has the full story): through it, safe code could bypass core's [handle validation](bolt-core-World) and reach Jolt directly. bolt-bevy now has no `rolt` or `joltc-sys` dependency at all, so a `rolt` type in this crate's API cannot even compile — every Jolt interaction goes through core's validated API. (Core's own getter of the same name has since been removed too: **no public escape hatch remains in either crate**, and new raw capabilities arrive as validated [core methods](bolt-core-World) instead, `user_data` being the first.)
+One deliberate omission: the wrapper has **no** `physics_system()` escape hatch. An earlier version exposed a passthrough returning a `&rolt::PhysicsSystem`; it was removed as a soundness fix ([issue #3](https://github.com/ItsPouria/bolt/issues/3) — [Architecture](Architecture) has the full story): through it, safe code could bypass core's [handle validation](bolt-core-World) and reach Jolt directly. bolt-bevy now has no `rolt` or `joltc-sys` dependency at all, so a `rolt` type in this crate's API cannot even compile — every Jolt interaction goes through core's validated API. (Core's own getter of the same name has since been removed too: **no public escape hatch remains in either crate**, and new raw capabilities arrive as validated [core methods](bolt-core-World) instead, `user_data` the first and `ray_cast` the second.)
+
+### `ray_cast` and the re-exports: making returned types nameable
+
+The raycast is pure delegation like its siblings — the same `Vec3`s in, an `Option<RayHit>` out, nothing to translate — but its arrival made an API gap visible. `spawn_body` returns core's [`BodyHandle`](bolt-core-World); `ray_cast` returns core's `RayHit`. A type a public API hands out must be **nameable** by its callers: before this change you could *receive* a `BodyHandle`, but writing it in your own function signatures or storing it in your own structs required depending on `bolt-core` directly — dragging a second crate into every project that only ever wanted Bolt's Bevy face. The fix is one line in `world.rs`:
+
+```rust
+pub use bolt_core::world::{BodyHandle, RayHit};
+```
+
+with the [prelude](https://github.com/ItsPouria/bolt/blob/main/bolt-bevy/src/prelude.rs) publishing them beside `PhysicsWorld`:
+
+```rust
+pub use crate::world::{BodyHandle, PhysicsWorld, RayHit};
+```
+
+so `use bolt_bevy::prelude::*` is now self-sufficient for every type the wrapper hands out. Notice the import split this forces in `world.rs`: plain `use` for machinery the wrapper consumes privately (`BodySpawn`, `BodyType`, `WorldConfig`, the aliased core world), `pub use` for vocabulary the public API returns (`BodyHandle`, `RayHit`).
+
+The delegation itself carries one Bevy-flavored promise in its doc comment: entities spawned by bolt-bevy store `entity.to_bits()` in the payload, so a hit maps back to the struck entity with `Entity::from_bits(hit.user_data)`. And the gotcha rides along in bold: **the direction's magnitude is the ray's maximum distance** — a normalized direction casts a 1-meter ray. The full semantics (closest hit, fraction math, slot-table validation of the hit) live on the [world page](bolt-core-World).
 
 ---
 

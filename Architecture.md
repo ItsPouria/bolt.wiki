@@ -108,6 +108,8 @@ Because the two crates can't share types (see [decision 6](#5-the-decisions) bel
 
 Why mirrors instead of one shared type? A Bevy component needs `#[derive(Component, Reflect)]`, which comes from `bevy_ecs`. If `bolt-core` exposed the same types, it would need `bevy_reflect` too, and the zero-Bevy-dependency rule would be dead. So each side owns its type, and the [wrapper](bolt-bevy-Wrapper-and-Plugin) translates at the boundary. The cost is a handful of `match` statements; the benefit is that `bolt-core` stays portable forever.
 
+Not everything that crosses the boundary is a mirror, though. The types the wrapper's API *returns* — [`BodyHandle`](bolt-core-World) and `RayHit` (from the [raycast](bolt-core-World)) — are core's own types, unconverted: they cross by **re-export**, published from `bolt_bevy::world` and the [prelude](bolt-bevy-Wrapper-and-Plugin) so callers can name them without depending on `bolt-core` directly. That doesn't soften the [Jolt-type rule](#2-translate-and-delegate) above: the rule bans `rolt`/`joltc-sys` types in bolt-bevy's public API, and bolt-core's own vocabulary is precisely what's allowed through.
+
 ---
 
 ## 4. Addressing Bodies: Opaque Handles
