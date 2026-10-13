@@ -91,7 +91,7 @@ let result = self.0.spawn_body(spawn);
 
 Every method on the wrapper is this shape: convert, call the identical method on `self.0`, return. There is exactly **one** place in the codebase where Bevy data becomes physics data.
 
-A hard rule follows from this: **no Jolt/`rolt` type appears in `bolt-bevy`'s public API.** If you use `bolt-bevy`, you never import `rolt`. The only Jolt-flavored thing you can reach is the [`physics_system()` escape hatch](bolt-bevy-Wrapper-and-Plugin), which hands you a `rolt::PhysicsSystem` *borrowed from core*; this is a deliberate, acknowledged escape hatch, not part of the normal API surface.
+A hard rule follows from this: **no Jolt/`rolt` type appears in `bolt-bevy`'s public API.** If you use `bolt-bevy`, you never import `rolt`. Earlier versions made one acknowledged exception — a `physics_system()` passthrough handing you a `rolt::PhysicsSystem` *borrowed from core* — but it was removed (tracked in [issue #3](https://github.com/ItsPouria/bolt/issues/3)): `rolt` exposes mutators like `destroy_body` as safe `&self` methods, so through the passthrough safe code could destroy bodies behind the [slot table](bolt-core-World)'s back and mutate Jolt state through a shared reference — desyncing handle validation and falsifying the reviewed `unsafe impl Sync` the wrapper leans on. Today the rule is not a convention but a property of the dependency graph: `bolt-bevy` has no `rolt` dependency at all, so a `rolt` type in its public API would not compile.
 
 ---
 
