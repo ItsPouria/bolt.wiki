@@ -24,7 +24,7 @@ let stale = BodyHandle(BodyId::new(body_id.0.raw() + (1 << 23)));   // same slot
 
 That last one is the crown jewel: `test_stale_generation_handle_is_invalid` takes a *legitimate* handle, destroys its body, then bumps only the 8-bit generation field (`+ (1 << 23)`; the sequence field starts at bit 23, see the [BodyID layout](bolt-core-World)). The result addresses the *same slot index* as a handle that used to be real. The test asserts `is_active` is `false` and `get_transform` is `None`: the [slot table](bolt-core-World) must reject it on the generation mismatch alone. **This test is the regression tripwire for the entire handle-validation design**: if someone "optimizes" `is_valid` to compare only the index, this is the test that fails.
 
-The rest of the tier walks each API's edge behavior: invalid/unallocated IDs are no-ops (never panics, never touches Jolt), NaN/negative `step` deltas are ignored, capacity overflow of `temp_allocator_size_mb` panics with the exact expected message (`#[should_panic(expected = …)]`), a world dropped with 10 live bodies shuts down cleanly (the `JPH_ASSERT(mNumBodies == 0)` tripwire), user data round-trips through Jolt, and every spawn mode (static/kinematic/dynamic, invalid shape) behaves.
+The rest of the tier walks each API's edge behavior: invalid/unallocated IDs are no-ops (never panics, never touches Jolt), NaN/negative `step` deltas are ignored, capacity overflow of `temp_allocator_size_mb` panics with the exact expected message (`#[should_panic(expected = …)]`), a world dropped with 10 live bodies shuts down cleanly (the `JPH_ASSERT(mNumBodies == 0)` tripwire), user data round-trips through the public [`user_data` getter](bolt-core-World), and every spawn mode (static/kinematic/dynamic, invalid shape) behaves. A newer set of tripwires pins Jolt's own behavior: a destroyed-then-respawned slot is **recycled** and its original handle still rejected, 64 spawns hand out **64 distinct handles**, a world holding a static + kinematic + dynamic body **drops cleanly**, and a zero or negative `collision_steps` **clamps to one step** rather than tripping a Jolt assert.
 
 **Limitation:** white-box tests can silently drift from the public contract: they see internals, so they'd keep passing even if the public API stopped being safe. That's what the next tier is for.
 
@@ -43,7 +43,7 @@ This is the **forging-vs-contract** split, and it's worth spelling out:
 - **Forging** (can a stranger build a fake handle?) is *prevented by the type system*: the private field makes it a compile error out here. No test can even express it; that's the proof.
 - **Contract** (does the world actually reject handles that *become* invalid?) is *runtime behavior*, and this suite pins it, using only handles obtained from `spawn_body`.
 
-The four tests, each a sentence of the public contract:
+The six tests, each a sentence of the public contract:
 
 | Test | Contract |
 |---|---|
@@ -51,8 +51,10 @@ The four tests, each a sentence of the public contract:
 | `stale_handles_are_rejected_after_destroy` | After `destroy_body`, getters return `None`/`false` and setters are **safe no-ops** |
 | `double_destroy_reports_false` | `destroy_body` returns `true` once, then `false` (idempotent, no side effects) |
 | `cross_world_handles_do_not_corrupt` | World A's handle used on world B: **safe but arbitrary**, with no panic and no memory corruption |
+| `user_data_round_trips_through_public_api` | The `user_data` payload comes back through the public getter while the body lives, and reads `None` after destroy |
+| `spawn_reports_none_when_the_world_is_at_capacity` | Spawning into a world already at `max_bodies` returns `None`, not a panic |
 
-The last one deserves a note: cross-world use is documented as [*safe-but-wrong*](bolt-core-World) (validation runs against B's slot table, so the outcome depends on what occupies the same slot in B). The test doesn't assert *what* B returns; it asserts the interaction is memory-safe and panic-free. If someone tightens handles to be world-scoped (e.g. a world ID baked into the handle), this test's assertion stays true and can be strengthened.
+The cross-world one deserves a note: cross-world use is documented as [*safe-but-wrong*](bolt-core-World) (validation runs against B's slot table, so the outcome depends on what occupies the same slot in B). The test doesn't assert *what* B returns for the foreign handle; it now drives the full read/write surface through it — the getters, `user_data`, all three setters — and asserts only that the interaction is memory-safe, panic-free, and leaves both worlds working through their own handles afterwards. If someone tightens handles to be world-scoped (e.g. a world ID baked into the handle), this test's assertion stays true and can be strengthened.
 
 **Limitation:** tier 2 sees only `bolt-core`'s API. It knows nothing about Bevy; it can't catch "the ECS systems leak bodies" or "gravity sync broke." That's the last tier.
 
@@ -74,6 +76,12 @@ These tests are written the way a player would experience the engine: spawn enti
 | `test_kinematic_body_defies_gravity` | Kinematic bodies ignore gravity entirely |
 | `test_apply_velocities_syncs_with_physics_engine` | Writing `LinearVelocity` on a kinematic body moves it exactly 10 m in 1 s |
 | `test_{sphere,capsule,cylinder}_dynamic_body_falls` | All four colliders spawn and simulate (box is covered above) |
+| `test_user_data_maps_bodies_back_to_entities` | The payload stored at spawn is `entity.to_bits()` and comes back through core's public `user_data` getter — the query-hit→entity mapping |
+| `test_static_body_transform_stays_user_authoritative` | Sync never rewrites a static's `Transform`; the user stays the authority (moving the `Transform` teleports the Jolt body) |
+| `test_gravity_change_applies_mid_simulation` | Inserting `Gravity(Vec3::ZERO)` mid-run stops vertical acceleration on the next tick |
+| `test_despawning_parent_destroys_child_physics_bodies` | Despawning a parent recursively despawns the child — and the child's Jolt body is destroyed, not leaked |
+| `test_physics_config_inserted_before_plugin_wins` | A `PhysicsConfig` inserted before `BoltPlugin` wins: `max_bodies: 1` really caps the world at one body |
+| `test_velocity_write_on_dynamic_body_moves_it` | Writing `LinearVelocity` on a **dynamic** body moves it too (~−2.5 m from −5 m/s over 0.5 s, damping accounted) |
 
 ### The `advance_time_safely` pattern, a Bevy testing lesson in itself
 

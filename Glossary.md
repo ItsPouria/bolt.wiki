@@ -68,7 +68,7 @@ Registers a type with Bevy's runtime type-metadata system so tools (scene serial
 
 ### Escape hatch
 
-A deliberate, documented hole in an abstraction. `PhysicsWorld::physics_system()` returns the raw Jolt system so you can reach unwrapped capabilities (contact listeners, constraints), with the explicit caveat that *you* skip Bolt's validation. See [The Physics World](bolt-core-World).
+A deliberate, documented hole in an abstraction — a *historical* term in Bolt's docs: both hatches (bolt-bevy's `physics_system()` passthrough and bolt-core's getter of the same name) were removed for soundness ([issue #3](https://github.com/ItsPouria/bolt/issues/3)); raw Jolt access let safe code skip [handle validation](bolt-core-World). Unwrapped capabilities now arrive as validated `PhysicsWorld` methods instead — `user_data` is the first.
 
 ### ECS (Entity Component System)
 

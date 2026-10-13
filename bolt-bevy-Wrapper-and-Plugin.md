@@ -45,7 +45,7 @@ Putting it in `WorldConfig` would bake a per-tick policy into a startup-time str
 
 ### `spawn_body`: the one method that translates
 
-Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `get_transform`, `get/set_linear_velocity`, `get/set_angular_velocity`, `destroy_body`; each just calls `self.0.same_method(...)`). Only `spawn_body` does real work, because it's the only place Bevy data exists:
+Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `get_transform`, `get/set_linear_velocity`, `get/set_angular_velocity`, `user_data`, `destroy_body`; each just calls `self.0.same_method(...)`). Only `spawn_body` does real work, because it's the only place Bevy data exists:
 
 ```rust
 #[allow(clippy::too_many_arguments)]
@@ -86,7 +86,7 @@ impl FromWorld for PhysicsWorld {
 
 `FromWorld` is Bevy's trait for "construct me out of the ECS world"; it's what makes `app.init_resource::<PhysicsWorld>()` work when the resource needs other resources to build. The logic: if a `PhysicsConfig` is already inserted (e.g. you added it before the plugin, or `BoltPlugin` inserted its own), use it; otherwise default. This ordering dance is why the plugin inserts config *before* `init_resource::<PhysicsWorld>` (see below).
 
-One deliberate omission: the wrapper has **no** `physics_system()` escape hatch. An earlier version exposed a passthrough returning a `&rolt::PhysicsSystem`; it was removed as a soundness fix ([issue #3](https://github.com/ItsPouria/bolt/issues/3) — [Architecture](Architecture) has the full story): through it, safe code could bypass core's [handle validation](bolt-core-World) and reach Jolt directly. bolt-bevy now has no `rolt` or `joltc-sys` dependency at all, so a `rolt` type in this crate's API cannot even compile — every Jolt interaction goes through core's validated API. (Core's own `PhysicsWorld` still offers `physics_system()`; that hatch lives in [bolt-core](bolt-core-World), not here.)
+One deliberate omission: the wrapper has **no** `physics_system()` escape hatch. An earlier version exposed a passthrough returning a `&rolt::PhysicsSystem`; it was removed as a soundness fix ([issue #3](https://github.com/ItsPouria/bolt/issues/3) — [Architecture](Architecture) has the full story): through it, safe code could bypass core's [handle validation](bolt-core-World) and reach Jolt directly. bolt-bevy now has no `rolt` or `joltc-sys` dependency at all, so a `rolt` type in this crate's API cannot even compile — every Jolt interaction goes through core's validated API. (Core's own getter of the same name has since been removed too: **no public escape hatch remains in either crate**, and new raw capabilities arrive as validated [core methods](bolt-core-World) instead, `user_data` being the first.)
 
 ---
 

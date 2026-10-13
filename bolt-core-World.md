@@ -253,21 +253,11 @@ Steps, in order:
 
 ---
 
-## 8. The Escape Hatches: `physics_system` and `body_interface`
+## 8. Raw Access: the Private `body_interface` Helper (and the Hatch That's Gone)
 
-```rust
-pub fn physics_system(&self) -> &PhysicsSystem {
-    &self.physics_system
-}
-```
+There is no escape hatch here anymore — and that is a decision. `PhysicsWorld` once exposed a public `physics_system()` getter handing you a `&rolt::PhysicsSystem`, the deliberate door to capabilities `bolt-core` did not yet wrap (narrow-phase queries, contact listeners, constraints). It was removed in the [issue #3](https://github.com/ItsPouria/bolt/issues/3) soundness work ([Architecture](Architecture) has the full story): `rolt` exposes mutators as safe `&self` methods, so through the getter safe code could mutate or destroy Jolt state behind the [slot table](#6-is_valid-and-the-slot-table)'s back. **No public escape hatch remains in either crate** — bolt-bevy's passthrough went first, core's getter followed. Future raw-ish capabilities (raycasts, contact listeners) will arrive as *validated* `PhysicsWorld` methods instead; [`user_data`](#11-the-crud-methods) is the first.
 
-This returns a shared reference to the underlying Jolt system, the deliberate escape hatch for capabilities `bolt-core` does not yet wrap (narrow-phase queries, contact listeners, constraints). The doc comment sets the contract plainly:
-
-> Prefer the methods on `PhysicsWorld` where available: they validate body IDs against the slot table before touching Jolt state, while anything done through this reference is the caller's responsibility.
-
-Note the type: because it dereferences through [`ManuallyDrop`](Glossary), this is a normal `&PhysicsSystem` that borrows the world; it cannot outlive it, and it exposes no destructors. Through it you reach safe `rolt` APIs (e.g. the unit tests use `physics_system().body_interface().user_data(...)`).
-
-The private counterpart is:
+What remains is the private helper every method funnels through:
 
 ```rust
 /// # Safety
@@ -444,7 +434,7 @@ pub fn set_linear_velocity(&mut self, handle: BodyHandle, linear_velocity: Vec3)
 The template, always in this order:
 
 1. **`is_valid(handle)`**: reject unknown/destroyed/stale handles. Queries return `None`/`false`; setters are silent no-ops; `destroy_body` returns `false`.
-2. **`IsAdded` re-check**: a second, engine-side confirmation that the body is actually in the simulation. (A body could have been removed through the `physics_system()` escape hatch without going through the slot table; belt and suspenders.)
+2. **`IsAdded` re-check**: a second, engine-side confirmation that the body is actually in the simulation. (Historically this guarded against a body removed through the old `physics_system()` escape hatch without going through the slot table. That hatch is gone from public code, but the check stays as defense in depth: it would catch any internal desync between the slot table and Jolt itself, and it lives on until the [issue #6](https://github.com/ItsPouria/bolt/issues/6) hot-path cleanup decides its fate.)
 3. **The `unsafe` FFI call**, with a SAFETY comment whose justification is always the same two facts: the handle was validated against the slot table, and the added-check passed.
 
 The full method set:
@@ -455,6 +445,7 @@ The full method set:
 | `get_transform` | `(&self, BodyHandle) -> Option<(Vec3, Quat)>` | `None` |
 | `get_linear_velocity` | `(&self, BodyHandle) -> Option<Vec3>` | `None` |
 | `get_angular_velocity` | `(&self, BodyHandle) -> Option<Vec3>` | `None` |
+| `user_data` | `(&self, BodyHandle) -> Option<u64>` | `None` |
 | `set_position_and_rotation` | `(&mut self, BodyHandle, Vec3, Quat)` | no-op (wakes the body: passes `JPC_ACTIVATION_ACTIVATE`) |
 | `set_linear_velocity` | `(&mut self, BodyHandle, Vec3)` | no-op |
 | `set_angular_velocity` | `(&mut self, BodyHandle, Vec3)` | no-op |
@@ -565,8 +556,8 @@ The practical consequence: `PhysicsWorld` works as a `Res<PhysicsWorld>` / `ResM
 
 The world's test suite lives in two places, and the split is deliberate ([full story](Testing-Strategy)):
 
-- **In-crate unit tests** (bottom of `world.rs`) are *white-box*: they construct `BodyHandle` values directly through the private field, forging raw IDs to prove that invalid, unallocated, and **stale-generation** handles are rejected. The staleness test literally adds `1 << 23` to a destroyed body's raw ID, bumping the generation while keeping the index.
-- **`bolt-core/tests/handles.rs`** is a separate crate that can *only* use the public API. It proves the contract from the outside: handles stay valid while their body lives, go dead after destroy, double-destroy reports `false`, and cross-world handles never corrupt memory.
+- **In-crate unit tests** (bottom of `world.rs`) are *white-box*: they construct `BodyHandle` values directly through the private field, forging raw IDs to prove that invalid, unallocated, and **stale-generation** handles are rejected. The staleness test literally adds `1 << 23` to a destroyed body's raw ID, bumping the generation while keeping the index. A newer set of tripwires pins Jolt's *real* behavior where forging can't reach it: one spawns → destroys → spawns again to prove a **recycled slot** rejects its original handle; one demands **64 unique handles** from 64 spawns; one drops a world holding a **static, a kinematic, and a dynamic** body cleanly; and one clamps a **zero or negative substep count** to a single collision step instead of tripping a Jolt assert. The user-data test round-trips the payload through the public [`user_data`](#11-the-crud-methods) getter — and asserts `None` once the body is destroyed.
+- **`bolt-core/tests/handles.rs`** is a separate crate that can *only* use the public API. It proves the contract from the outside: handles stay valid while their body lives, go dead after destroy, double-destroy reports `false`, `user_data` round-trips through the public API, a world at capacity reports `None` for the spawn rather than panicking, and cross-world handles never corrupt memory.
 
 ---
 
