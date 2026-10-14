@@ -491,6 +491,8 @@ pub fn ray_cast(&self, origin: Vec3, direction: Vec3) -> Option<RayHit>
 
 The ray is a segment from `origin` along `direction`, and **the magnitude of `direction` is the ray's maximum distance**: a normalized direction casts a 1-meter ray. To probe 10 m along a unit vector `dir`, pass `dir * 10.0`. The query returns the **single closest** body the segment intersects — Jolt walks its broadphase trees, tests the surviving candidates exactly, and keeps the smallest fraction, pruning everything farther as it goes. Bodies beyond the ray's length are never reported.
 
+One consequence of the closest-hit contract bites early: **a ray whose origin lies on or inside a body reports that body itself at fraction `0.0`**, shadowing everything downrange. Confirmed with a probe during the `raycast_demo` build — an origin exactly on a sphere's surface returned `Some` at fraction `0.0`, an origin just beyond it returned `None`. Callers casting from inside their own geometry must offset the origin past it; the proper remedy, a body filter that excludes the shooter, is the deferred filter capability tracked in [#9](https://github.com/ItsPouria/bolt/issues/9).
+
 The `RayHit` struct (declared in this file, just after `BodyHandle`) carries four fields, all prepared before you see them:
 
 ```rust

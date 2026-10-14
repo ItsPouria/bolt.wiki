@@ -120,10 +120,11 @@ Jolt is tuned for **meters, kilograms, seconds**. All Bolt surfaces follow: posi
 
 Everything above is about bodies the simulation moves; a **raycast** asks the world a question instead: *starting here, traveling this way — what would I hit first?* A ray is a segment (an origin plus a direction vector), and the answer is a single point of contact. Games use raycasts for line-of-sight tests, laser sights, mouse picking ("what did I click on?"), and ground detection under a character's feet.
 
-Bolt exposes it as [`PhysicsWorld::ray_cast`](bolt-core-World), which returns the **closest** hit — or `None` if the ray misses everything. Two properties do most of the surprising:
+Bolt exposes it as [`PhysicsWorld::ray_cast`](bolt-core-World), which returns the **closest** hit — or `None` if the ray misses everything. Three properties do most of the surprising:
 
 - **The direction's length is the ray's length.** The direction is not normalized for you: its magnitude is the maximum distance the ray travels. A normalized direction casts a 1-meter ray; to probe 10 m along a unit vector `dir`, pass `dir * 10.0`.
 - **Hits are reported as a fraction, not a distance.** `fraction` runs from 0.0 at the origin to 1.0 at the ray's far end; multiply it by the direction's magnitude to get meters. The impact point comes computed: `origin + fraction * direction`.
+- **A ray that starts on or inside a body hits *that* body, at fraction 0.0.** The closest-hit rule then makes it permanent — nothing farther down the ray can ever be reported. This bit the `raycast_demo` example on its first run: a sphere firing from its own surface "hit" itself at 0.0 m forever, the ray rendering as a dot hugging the sphere while the crates went unreported. When casting from a character, camera, or muzzle, start the origin *past* your own geometry; the general remedy — a body filter excluding the shooter — is future work ([#9](https://github.com/ItsPouria/bolt/issues/9)).
 
 The round trip back to the ECS is the [`user_data`](Glossary) payload doing its job: bolt-bevy stores `entity.to_bits()` in every body it spawns, so the struck entity is `Entity::from_bits(hit.user_data)`. A raycast is read-only — it wakes no one and advances nothing — so it is safe to fire between steps, from any system.
 
