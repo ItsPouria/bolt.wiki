@@ -563,24 +563,42 @@ Swap steps 2–4 and you have use-after-free during shutdown: the kind of bug th
 ## 13. `Send` / `Sync`
 
 ```rust
-// SAFETY: The Jolt `PhysicsSystem` is designed for multi-threaded access.
-// SAFETY: The Jolt `PhysicsSystem` and `BodyInterface` are internally synchronized
-// via mutexes (num_body_mutexes). We enforce that `PhysicsWorld` only exposes
-// Jolt state mutation through `&mut self` (exclusive access), ensuring no
-// data races can occur from the Rust side.
+// SAFETY: `PhysicsWorld` owns every C++ resource it touches — the
+// `PhysicsSystem`, the temp allocator, and the job system's worker threads
+// (allocated in `new`, freed only in `Drop`) — and none of them have thread
+// affinity. The Rust-side state (`slots`, `user_data`) is plain data. Moving
+// the world between threads therefore moves everything it depends on with it.
 unsafe impl Send for PhysicsWorld {}
-// SAFETY: See Send justification. Jolt's C++ locks make `&self` reads safe across threads.
+
+// SAFETY: Sharing `&PhysicsWorld` across threads is sound because no public
+// API mutates Jolt state through `&self`:
+// - Every mutating method takes `&mut self`, so the borrow checker rules out
+//   any overlap between mutation and anything else from the Rust side.
+// - The `&self` surface is read-only: body queries (`get_transform`,
+//   `user_data`, `is_active`, ...) go through Jolt's *locking* body interface
+//   (`JPC_PhysicsSystem_GetBodyInterface`, internally mutex-protected), and
+//   `ray_cast` goes through rolt's `NarrowPhaseQuery`, a read-only view.
+// - The one raw door — the private `body_interface()` helper — never leaves
+//   the crate: only this impl's own methods reach it, readers and writers
+//   alike, each validating handles first (the reads are safe because the
+//   helper returns Jolt's *locking* interface). The public `physics_system()`
+//   escape hatch was removed precisely because it let safe code bypass all
+//   of this.
+// - `step` drives Jolt's own worker threads, but only while the caller
+//   holds `&mut self`, so no `&self` reader can overlap a step.
+// Rust-level exclusivity is the primary guarantee; Jolt's locks are defense
+// in depth.
 unsafe impl Sync for PhysicsWorld {}
 ```
 
 Why do these need manual implementation at all? Normally the compiler *derives* thread-safety automatically from a struct's fields. But the fields here are `ManuallyDrop` and raw C++ pointers, for which the compiler must assume the worst, so the safe defaults would be "not `Send`, not `Sync`," and you could never put a `PhysicsWorld` in a Bevy resource (which requires both). The `unsafe impl`s are the programmer telling the compiler: "I have verified this is safe."
 
-The two-line argument, in plain language:
+The argument, in plain language:
 
-- **`Send`** (movable between threads): the world owns everything it touches, and *all* mutation goes through `&mut self`, which the borrow checker guarantees is exclusive. Two threads can never simultaneously mutate it, so there is no Rust-side data race by construction.
-- **`Sync`** (shareable as `&PhysicsWorld` across threads): the read-only methods (queries, `is_valid`) hit Jolt state that Jolt itself protects with internal mutexes; that's the `num_body_mutexes` parameter passed as `0` ("default") in `new`.
+- **`Send`** (movable between threads): an *ownership* argument. The world owns every C++ resource it touches — the `PhysicsSystem`, the temp allocator, and the job system's worker threads (allocated in [`new`](#7-new-construction), freed only in [`Drop`](#12-drop-teardown-ordering-is-load-bearing)) — and none of them have thread affinity. The Rust-side state (`slots`, `user_data`) is plain data. Moving the world between threads therefore moves everything it depends on with it.
+- **`Sync`** (shareable as `&PhysicsWorld` across threads): an *exclusivity* argument. No public API mutates Jolt state through `&self`. Every mutating method takes `&mut self`, which the borrow checker guarantees is exclusive, so mutation can never overlap anything else. What remains on the `&self` surface is read-only: body queries (`get_transform`, `user_data`, `is_active`, …) go through Jolt's *locking* body interface, and [`ray_cast`](#11-the-crud-methods) goes through rolt's `NarrowPhaseQuery`, a read-only view. The one raw door — the private [`body_interface()` helper](#8-raw-access-the-private-body_interface-helper-and-the-hatch-thats-gone) — never leaves the crate: only the impl's own methods reach it, readers and writers alike, each validating handles first (the reads are safe because the helper returns the *locking* interface). The public [`physics_system()` escape hatch](#8-raw-access-the-private-body_interface-helper-and-the-hatch-thats-gone) was removed in the [issue #3](https://github.com/ItsPouria/bolt/issues/3) soundness work precisely because it let safe code bypass all of this. And [`step`](#9-step-and-set_gravity) drives Jolt's worker threads only while the caller holds `&mut self`, so no reader can overlap a step.
 
-The practical consequence: `PhysicsWorld` works as a `Res<PhysicsWorld>` / `ResMut<PhysicsWorld>` in any Bevy system. Bevy's own scheduler additionally ensures systems reading the same resource don't run concurrently, so the mutex layer is defense in depth, not the first line.
+The practical consequence: `PhysicsWorld` works as a `Res<PhysicsWorld>` / `ResMut<PhysicsWorld>` in any Bevy system. Bevy's scheduler never runs systems with conflicting resource access at the same time, but it *will* run several `Res<PhysicsWorld>` readers in parallel on different threads — exactly the situation `Sync` exists for. Rust-level exclusivity is the primary guarantee; Jolt's internal mutexes are defense in depth. And the promise is pinned, not just claimed: a compile-time test, `physics_world_is_send_and_sync`, fails to build if either `unsafe impl` is ever removed (see [Testing Strategy](Testing-Strategy)).
 
 ---
 

@@ -180,7 +180,7 @@ The mandatory plain-language justification above every `unsafe` block: which inv
 
 ### Send / Sync
 
-Rust's auto traits marking a type as movable between threads (`Send`) / shareable by reference across threads (`Sync`). Types holding raw pointers don't get them automatically; `PhysicsWorld` declares them with `unsafe impl` plus a two-line proof (mutation only via `&mut self`; Jolt internally mutexed) ([full argument](bolt-core-World)). *What breaks without them:* `PhysicsWorld` couldn't be a Bevy resource at all.
+Rust's auto traits marking a type as movable between threads (`Send`) / shareable by reference across threads (`Sync`). Types holding raw pointers don't get them automatically; `PhysicsWorld` declares them with `unsafe impl` plus a documented proof (`Send`: the world owns every C++ resource it depends on; `Sync`: mutation only via `&mut self`, so the `&self` surface is read-only) ([full argument](bolt-core-World)). *What breaks without them:* `PhysicsWorld` couldn't be a Bevy resource at all.
 
 ### Sleeping body
 
