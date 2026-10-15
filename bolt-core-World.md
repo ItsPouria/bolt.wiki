@@ -198,9 +198,9 @@ Cost: one branch, one mask, one bounds check, one 32-bit compare on contiguous m
 
 ### The defensive `INVALID` check
 
-The explicit `raw == INVALID_BODY_ID` test looks redundant: its index (8,388,607) sits far beyond any sane `max_bodies`, so the bounds check alone would reject it. The doc comment explains why it stays:
+The explicit `raw == INVALID_BODY_ID` test looks redundant: its index (8,388,607) is the last slot of a maximum-capacity world — construction caps `max_bodies` at exactly that many slots (`JOLT_MAX_BODIES`), so the slot legally exists. The doc comment explains why the check stays:
 
-> But if a world were ever configured with more slots than Jolt's own `cMaxBodyIndex`, that slot could exist and hold a matching value — validating the invalid ID. Defensive completeness costs one compare.
+> If it were ever recycled to hold a matching raw value, the index/generation comparison alone would validate the invalid ID. Defensive completeness costs one compare.
 
 In other words: the check is not dead code, and the configuration that awakens it is legal, not a mistake. `max_bodies` may legitimately be 8,388,608 — exactly `JOLT_MAX_BODIES`, the largest count Jolt's 23-bit index allows ([§1](#1-two-constants-you-must-understand-first)); anything larger is rejected at [construction](#7-new-construction) — and such a world's slot table has a slot 8,388,607. That slot can hold `0xFFFF_FFFF` (it is the free marker), so without the early return the invalid sentinel would validate as a real body. One compare makes the function correct under *all* legal configurations, not just sane ones.
 
