@@ -81,7 +81,7 @@ These tests are written the way a player would experience the engine: spawn enti
 | `test_gravity_change_applies_mid_simulation` | Inserting `Gravity(Vec3::ZERO)` mid-run stops vertical acceleration on the next tick |
 | `test_despawning_parent_destroys_child_physics_bodies` | Despawning a parent recursively despawns the child — and the child's Jolt body is destroyed, not leaked |
 | `test_physics_config_inserted_before_plugin_wins` | A `PhysicsConfig` inserted before `BoltPlugin` wins: `max_bodies: 1` really caps the world at one body |
-| `test_velocity_write_on_dynamic_body_moves_it` | Writing `LinearVelocity` on a **dynamic** body moves it too (~−2.5 m from −5 m/s over 0.5 s, damping accounted) |
+| `test_velocity_write_on_dynamic_body_moves_it` | Writing `LinearVelocity` on a **dynamic** body moves it too: spawned with `LinearDamping(0.0)`, travel is analytic and asserted **exact** (y = 7.5 from −5 m/s over 0.5 s; the 1/64 s fixed timestep is binary-exact) |
 | `test_raycast_maps_hit_back_to_entity` | A ray cast down at a static floor returns the floor's own entity — `Entity::from_bits(hit.user_data)` — with fraction ≈ 0.4 on a 10 m ray and the hit at (0, 1, 0) |
 
 ### The `advance_time_safely` pattern, a Bevy testing lesson in itself
