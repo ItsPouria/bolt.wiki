@@ -82,6 +82,8 @@ let spawn = BodySpawn {
     rotation,
     linear_velocity,
     angular_velocity,
+    linear_damping,
+    angular_damping,
     user_data: entity.to_bits(),
     use_ccd,
 };
@@ -104,7 +106,7 @@ Because the two crates can't share types (see [decision 6](#5-the-decisions) bel
 | `RigidBody` (component)      | `BodyType` (enum)         | `match` in `PhysicsWorld::spawn_body` |
 | `Collider` (component)       | `ShapeSpec` (enum)        | `Collider::to_spec(scale)` |
 | `PhysicsConfig` (resource)   | `WorldConfig` (plain data)| `From<&PhysicsConfig> for WorldConfig` |
-| none (assembled on the fly)  | `BodySpawn` (parameter object) | built inside `PhysicsWorld::spawn_body` |
+| `BodySpawnRequest` (parameter object, borrowed) | `BodySpawn` (parameter object) | built inside bolt-bevy's `PhysicsWorld::spawn_body` |
 
 Why mirrors instead of one shared type? A Bevy component needs `#[derive(Component, Reflect)]`, which comes from `bevy_ecs`. If `bolt-core` exposed the same types, it would need `bevy_reflect` too, and the zero-Bevy-dependency rule would be dead. So each side owns its type, and the [wrapper](bolt-bevy-Wrapper-and-Plugin) translates at the boundary. The cost is a handful of `match` statements; the benefit is that `bolt-core` stays portable forever.
 
@@ -131,7 +133,7 @@ Bolt 0.2.0 was a ground-up refactor (tracked in [issue #2](https://github.com/It
 | 1 | Dense [generation slot table](bolt-core-World) for handle validation | `HashMap<BodyId, UserData>` | Hot-path validation becomes one masked compare on contiguous memory instead of a hashed lookup: no SipHash on every physics API call, and stale handles are rejected by a generation match. |
 | 2 | Opaque [`BodyHandle`](bolt-core-World) | Raw `rolt::BodyId` in the public API | Unforgeability at the type level; the spec called raw-ID forging a soundness hole. |
 | 3 | Hand-rolled, glam-free `joltc-sys` FFI in `bolt-core` | `rolt`'s wrapper methods (which take `rolt`'s `Vec3`) | Historical: Bevy 0.19 used glam 0.32 while `rolt` used 0.33. The two `Vec3` types were incompatible, so core marshalled fields by hand into `JPC_Vec3`. Bevy 0.20 unified glam at 0.33, so this can now be simplified; documented as a cleanup opportunity, not a permanent choice. See [Shapes & Layers](bolt-core-Shapes-and-Layers). |
-| 4 | [`BodySpawn`](bolt-core-World) parameter object | A 9-argument `spawn_body` function | A struct with named fields can't have its arguments swapped or misordered at call sites, defaults live in one place, and adding a field later doesn't change any signature. |
+| 4 | [`BodySpawn`](bolt-core-World) parameter object (second application: bolt-bevy's `BodySpawnRequest`) | A 9-argument `spawn_body` function | A struct with named fields can't have its arguments swapped or misordered at call sites, defaults live in one place, and adding a field later doesn't change any signature — proven when #8 added the two damping fields and every struct-update call site compiled untouched. |
 | 5 | Scale baked into [`ShapeSpec`](bolt-bevy-Components) at the boundary (`Collider::to_spec(scale)`) | Passing a transform/scale into `bolt-core` | Core never sees a transform; geometry arrives with final dimensions pre-multiplied. The physics runtime stays pure data-in/data-out. |
 | 6 | [Mirror types](#3-the-mirror-type-vocabulary) at the crate boundary | Shared types in `bolt-core` | Reflection (`#[derive(Reflect)]`) can't cross the crate boundary without dragging `bevy_reflect` into core, breaking zero-Bevy-dependency. |
 | 7 | `collision_steps` stays bevy-side in [`PhysicsConfig`](bolt-bevy-Wrapper-and-Plugin), not in `WorldConfig` | Putting it in `WorldConfig` | It is not a property of the world; it is a per-tick *stepping policy* chosen by the host application each frame. World construction parameters are fixed at startup; step policy can vary per call. |

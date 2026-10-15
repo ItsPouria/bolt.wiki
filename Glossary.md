@@ -54,6 +54,10 @@ A small rounding Jolt applies to box/cylinder edges (Bolt hardcodes 0.05 m) that
 
 *Local* = relative to an entity's parent; *world* = absolute in the simulation. Bevy stores local; Jolt speaks world. The whole conversion story is [Coordinate Systems](Coordinate-Systems-and-Hierarchies).
 
+### Damping (linear / angular)
+
+A per-body drag that decays velocity exponentially: `v(t) = v₀·e^(−d·t)`, coefficient in **1/s**. Jolt's default `0.05` retains ~97.5% of a body's speed after half a second; `0.0` keeps analytic gameplay math exact. Bolt exposes it as the [`LinearDamping`/`AngularDamping` components](bolt-bevy-Components), **read once at spawn** (runtime mutation awaits an upstream JoltC API); the world rejects non-finite or negative values rather than tripping Jolt's assert ([contract](bolt-core-World), [physics](Physics-Concepts)). *What breaks without the validation:* negative damping adds energy, and Jolt's own assert on it is a debug-build process abort.
+
 ### Dense table
 
 An array indexed directly by ID with no hashing or gaps bookkeeping: slot `i` is at memory offset `i × size`. The [slot tables](bolt-core-World) are dense: validation is one masked compare on contiguous memory. Contrast the rejected `HashMap`, where every lookup is a hash and the memory is scattered.
@@ -140,7 +144,7 @@ The precise, expensive pass that computes exact contact points between shape pai
 
 ### Newtype pattern
 
-Wrapping an existing type in a single-field struct to gain a new type with new semantics. Bolt's uses: [`BodyHandle`](#bodyhandle) (unforgeability) and [`LinearVelocity`](bolt-bevy-Components) (units + component-ness on a `Vec3`).
+Wrapping an existing type in a single-field struct to gain a new type with new semantics. Bolt's uses: [`BodyHandle`](#bodyhandle) (unforgeability), [`LinearVelocity`](bolt-bevy-Components) (units + component-ness on a `Vec3`), and [`LinearDamping`/`AngularDamping`](bolt-bevy-Components) (units on an `f32`).
 
 ### NonNull
 
@@ -156,7 +160,7 @@ A pointer passed *into* a C function as a "return slot" it fills in; e.g. `JPC_B
 
 ### Parameter object
 
-A struct bundling a function's arguments, replacing a long positional parameter list. [`BodySpawn`](bolt-core-World) is the pattern's poster child ([decision 4](Architecture)): named fields can't be silently swapped, and adding a field breaks no call sites.
+A struct bundling a function's arguments, replacing a long positional parameter list. [`BodySpawn`](bolt-core-World) is the pattern's poster child ([decision 4](Architecture)) and bolt-bevy's `BodySpawnRequest` its second application: named fields can't be silently swapped, and adding a field breaks no call sites — proven when the damping fields landed and every struct-update call site compiled untouched.
 
 ### `PhysicsWorld`
 
@@ -172,7 +176,7 @@ Jolt shapes are C++ objects with a reference count: creation grants one referenc
 
 ### Required components (`#[require(…)]`)
 
-Bevy's mechanism for auto-inserting companion components: adding `RigidBody` automatically adds `Transform`, `LinearVelocity`, `AngularVelocity`. See [Components](bolt-bevy-Components).
+Bevy's mechanism for auto-inserting companion components: adding `RigidBody` automatically adds `Transform`, `LinearVelocity`, `AngularVelocity`, `LinearDamping`, `AngularDamping`. See [Components](bolt-bevy-Components).
 
 ### SAFETY comment
 

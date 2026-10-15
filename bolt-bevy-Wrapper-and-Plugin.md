@@ -48,27 +48,31 @@ Putting it in `WorldConfig` would bake a per-tick policy into a startup-time str
 Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `get_transform`, `get/set_linear_velocity`, `get/set_angular_velocity`, `user_data`, `ray_cast`, `destroy_body`; each just calls `self.0.same_method(...)`). Only `spawn_body` does real work, because it's the only place Bevy data exists:
 
 ```rust
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_body(
-    &mut self,
-    entity: Entity,
-    collider: &Collider,
-    scale: Vec3,
-    transform: (Vec3, Quat),
-    rigidbody: &RigidBody,
-    linear_velocity: Vec3,
-    angular_velocity: Vec3,
-    use_ccd: bool,
-) -> Option<BodyHandle> {
+pub fn spawn_body(&mut self, request: BodySpawnRequest<'_>) -> Option<BodyHandle>
 ```
 
-Inside: `RigidBody` → `BodyType` via match, `collider.to_spec(scale)` bakes the geometry, `entity.to_bits()` becomes the `user_data` payload (so anything Jolt reports back can be mapped to an entity), and the assembled [`BodySpawn`](bolt-core-World) is handed to core. On failure it logs a `bevy::log::error!` with the entity and returns `None`: core reports failure silently as `None`, and the Bevy layer is where logging policy lives.
+The argument is **[`BodySpawnRequest`](https://github.com/ItsPouria/bolt/blob/main/bolt-bevy/src/world.rs)**, the Bevy-side parameter object — this page's old text documented a positional signature that had grown to ten arguments and promised it would "collapse into a bevy-side parameter object in a future pass." That pass happened ([#8](https://github.com/ItsPouria/bolt/issues/8)); the struct now carries everything the wrapper needs to convert one entity's components into a [`BodySpawn`](bolt-core-World):
 
-One honest note from the source, preserved here because it's a real roadmap item:
+```rust
+#[derive(Debug, Clone, Copy)]
+pub struct BodySpawnRequest<'a> {
+    pub entity: Entity,
+    pub collider: &'a Collider,
+    pub scale: Vec3,
+    pub position: Vec3,
+    pub rotation: Quat,
+    pub rigidbody: &'a RigidBody,
+    pub linear_velocity: Vec3,
+    pub angular_velocity: Vec3,
+    pub linear_damping: f32,
+    pub angular_damping: f32,
+    pub use_ccd: bool,
+}
+```
 
-> Intentionally preserves the original 9-parameter signature so `systems.rs` stays untouched mid-refactor; the ergonomic parameter object (`BodySpawn`) lives in bolt-core. Revisit in the Phase 4 API pass.
+It's a *borrowed* conversion vessel: `collider` and `rigidbody` are references into the entity's own components, so the [spawn system](bolt-bevy-Systems) builds one cheaply per entity without cloning anything. The named `position`/`rotation` fields replaced an anonymous `(Vec3, Quat)` tuple that had mechanically survived the collapse — a swap-proof of exactly the kind [decision 4](Architecture) exists to prevent. Damping rides along as plain `f32`s (the components are deref'd by the caller; see [Components](bolt-bevy-Components)). `BodySpawnRequest` is exported from the [prelude](https://github.com/ItsPouria/bolt/blob/main/bolt-bevy/src/prelude.rs) beside `PhysicsWorld`, since it's now part of the wrapper's public signature.
 
-Core got the parameter-object treatment ([decision 4](Architecture)); this wrapper signature is a known leftover from the pre-refactor API, kept deliberately so the refactor stayed shippable. Expect it to collapse into a bevy-side parameter object in a future pass.
+Inside: `RigidBody` → `BodyType` via match, `collider.to_spec(scale)` bakes the geometry, `entity.to_bits()` becomes the `user_data` payload (so anything Jolt reports back can be mapped to an entity), and the assembled [`BodySpawn`](bolt-core-World) is handed to core. On failure it logs a `bevy::log::error!` with the entity and returns `None`: core reports failure silently as `None` (invalid collider dimensions, non-finite/negative [damping](bolt-core-World), world at capacity), and the Bevy layer is where logging policy lives. This is the pattern's second application: core got [`BodySpawn`](bolt-core-World), and now the wrapper got its own request type — same rule, no positional argument lists on either side of the boundary.
 
 ### `FromWorld`: construction with a config
 
@@ -99,10 +103,10 @@ pub use bolt_core::world::{BodyHandle, RayHit};
 with the [prelude](https://github.com/ItsPouria/bolt/blob/main/bolt-bevy/src/prelude.rs) publishing them beside `PhysicsWorld`:
 
 ```rust
-pub use crate::world::{BodyHandle, PhysicsWorld, RayHit};
+pub use crate::world::{BodyHandle, BodySpawnRequest, PhysicsWorld, RayHit};
 ```
 
-so `use bolt_bevy::prelude::*` is now self-sufficient for every type the wrapper hands out. Notice the import split this forces in `world.rs`: plain `use` for machinery the wrapper consumes privately (`BodySpawn`, `BodyType`, `WorldConfig`, the aliased core world), `pub use` for vocabulary the public API returns (`BodyHandle`, `RayHit`).
+so `use bolt_bevy::prelude::*` is now self-sufficient for every type the wrapper hands out — including the `BodySpawnRequest` that its `spawn_body` signature demands. Notice the import split this forces in `world.rs`: plain `use` for machinery the wrapper consumes privately (`BodySpawn`, `BodyType`, `WorldConfig`, the aliased core world), `pub use` for vocabulary the public API returns (`BodyHandle`, `RayHit`) and takes in (`BodySpawnRequest`, defined in this file).
 
 The delegation itself carries one Bevy-flavored promise in its doc comment: entities spawned by bolt-bevy store `entity.to_bits()` in the payload, so a hit maps back to the struck entity with `Entity::from_bits(hit.user_data)`. And the gotcha rides along in bold: **the direction's magnitude is the ray's maximum distance** — a normalized direction casts a 1-meter ray. The full semantics (closest hit, fraction math, slot-table validation of the hit) live on the [world page](bolt-core-World).
 
@@ -142,7 +146,7 @@ app.init_resource::<Gravity>();
 
 `init_resource` constructs via `FromWorld`, which is why config insertion had to happen first.
 
-**3. Register reflected types**: `RigidBody`, `Collider`, `LinearVelocity`, `AngularVelocity`, `StaticMarker`, `PhysicsConfig`, `Gravity`. This is the runtime half of the `#[reflect(Component)]` / `#[reflect(Resource)]` attributes on those types ([why reflection matters](bolt-bevy-Components)). Notably absent: `JoltBody` and `ContinuousCollision`; the former wraps a core handle (no reflection impl), and the latter is opt-in-only and doesn't need scene serialization support yet.
+**3. Register reflected types**: `RigidBody`, `Collider`, `LinearVelocity`, `AngularVelocity`, `LinearDamping`, `AngularDamping`, `StaticMarker`, `PhysicsConfig`, `Gravity`. This is the runtime half of the `#[reflect(Component)]` / `#[reflect(Resource)]` attributes on those types ([why reflection matters](bolt-bevy-Components)). Notably absent: `JoltBody` and `ContinuousCollision`; the former wraps a core handle (no reflection impl), and the latter is opt-in-only and doesn't need scene serialization support yet. (The damping components *are* registered: scene serialization should round-trip them, and unlike `ContinuousCollision` they carry data worth inspecting.)
 
 **4. Chain the pipeline.**
 

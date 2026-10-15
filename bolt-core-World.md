@@ -93,6 +93,8 @@ pub struct BodySpawn {
     pub rotation: Quat,
     pub linear_velocity: Vec3,
     pub angular_velocity: Vec3,
+    pub linear_damping: f32,
+    pub angular_damping: f32,
     pub user_data: u64,
     pub use_ccd: bool,
 }
@@ -102,7 +104,9 @@ pub struct BodySpawn {
 
 - Named fields can't be silently swapped. With nine loose parameters, accidentally passing `angular_velocity` where `linear_velocity` belongs compiles fine and simulates wrong for weeks.
 - Geometry arrives **fully baked**: the doc comment requires "geometry fully baked (entity scale applied by the caller)" and "expressed in world space." `bolt-core` never sees a transform or a scale; whoever builds the `BodySpawn` has already multiplied everything out (bolt-bevy does this in [`Collider::to_spec`](bolt-bevy-Components)).
-- Adding a field later (say, friction override) doesn't change any call site that uses struct-update syntax.
+- Adding a field later (say, friction override) doesn't change any call site that uses struct-update syntax. That prediction has since been cashed for real: [#8](https://github.com/ItsPouria/bolt/issues/8) added the two damping fields and every struct-update call site compiled untouched.
+
+**The damping fields deserve their own mention.** `linear_damping` / `angular_damping` are the struct's first *validated* scalar inputs (see [§10](#10-spawn_body-from-bodyspawn-to-a-live-body)). Units are **inverse seconds**: velocity decays exponentially as `v(t) = v₀·e^(−d·t)`, so Jolt's own default of `0.05` retains ~97.5% of a body's speed after half a second, while `0.0` leaves analytic gameplay code (projectile arcs, aiming, replays) exact. Both are meaningful only for dynamic bodies and are **read once at spawn** — changing them on an existing body does nothing until it respawns, because runtime damping mutation awaits an upstream JoltC API (no `JPC_*Damping` functions exist at the pinned revision). `spawn_body` writes both explicitly into Jolt's `JPC_BodyCreationSettings`; before [#8](https://github.com/ItsPouria/bolt/issues/8) bodies silently inherited Jolt's 0.05 through `..Default::default()` — same numbers, but a knob that did nothing. The physics is in [Physics Concepts](Physics-Concepts); the Bevy-side components are in [Components](bolt-bevy-Components).
 
 **`user_data` deserves special mention.** Jolt identifies bodies by internal IDs; game code thinks in entities. This field is an opaque 64-bit payload stored inside Jolt and retrievable from queries. Bolt-bevy stores `entity.to_bits()` in it, so anything that comes back out of the physics engine can be mapped back to a Bevy entity.
 
@@ -323,6 +327,21 @@ glam's `Vec3` and Jolt's `JPC_Vec3` have the same three leading `f32`s but not t
 
 The full method assembles a `JPC_BodyCreationSettings` from the parameter object. The interesting parts:
 
+**Validation before anything reaches Jolt.** The method opens with the damping guard — the crate's first scalar-input validation at spawn:
+
+```rust
+// Damping must be finite and non-negative: Jolt asserts on negative
+// damping (a debug-build process abort), and negative damping adds
+// energy — always a bug, never a tuning choice.
+if !is_finite_and_non_negative(spawn.linear_damping)
+    || !is_finite_and_non_negative(spawn.angular_damping)
+{
+    return None;
+}
+```
+
+`is_finite_and_non_negative` is a private two-line predicate (`value.is_finite() && value >= 0.0`), and *both halves are load-bearing*: `>= 0.0` alone already rejects `NaN` (every comparison with `NaN` is false) but would accept `f32::INFINITY`, which would freeze a body on its first step — only the finiteness half catches that. The rationale for rejecting at all: Jolt's `MotionProperties` asserts damping ≥ 0, so a negative value is a debug-build process abort, and negative damping *adds* energy. The helper's doc comment nominates the predicate as the shared rule for friction when it is exposed (Jolt asserts non-negative there too); restitution will **not** reuse it, because restitution clamps instead of rejecting. Scope note, kept honest: today this validates exactly damping plus the shape — non-finite positions, rotations, or velocities still pass through ([#7](https://github.com/ItsPouria/bolt/issues/7)).
+
 **Motion type and quality from the enum:**
 
 ```rust
@@ -390,7 +409,7 @@ let handle = BodyHandle(BodyId::new(body_id));
 Some(handle)
 ```
 
-Failure modes are `None`, not panics: shape build failure or world-at-capacity both return `None` (bolt-bevy logs and strips the components; see [Systems](bolt-bevy-Systems)). Success writes the *full raw ID* (index + generation) into the slot and stores the user data in the parallel table, the ledger entry that makes every future `is_valid` call work.
+Failure modes are `None`, not panics: invalid damping (either field non-finite or negative — [rejected up front](#10-spawn_body-from-bodyspawn-to-a-live-body)), shape build failure, or world-at-capacity all return `None` (bolt-bevy logs and strips the components; see [Systems](bolt-bevy-Systems)). Success writes the *full raw ID* (index + generation) into the slot and stores the user data in the parallel table, the ledger entry that makes every future `is_valid` call work.
 
 ---
 
@@ -606,7 +625,7 @@ The practical consequence: `PhysicsWorld` works as a `Res<PhysicsWorld>` / `ResM
 
 The world's test suite lives in two places, and the split is deliberate ([full story](Testing-Strategy)):
 
-- **In-crate unit tests** (bottom of `world.rs`) are *white-box*: they construct `BodyHandle` values directly through the private field, forging raw IDs to prove that invalid, unallocated, and **stale-generation** handles are rejected. The staleness test literally adds `1 << 23` to a destroyed body's raw ID, bumping the generation while keeping the index. A newer set of tripwires pins Jolt's *real* behavior where forging can't reach it: one spawns → destroys → spawns again to prove a **recycled slot** rejects its original handle; one demands **64 unique handles** from 64 spawns; one drops a world holding a **static, a kinematic, and a dynamic** body cleanly; and one clamps a **zero or negative substep count** to a single collision step instead of tripping a Jolt assert. The user-data test round-trips the payload through the public [`user_data`](#11-the-crud-methods) getter — and asserts `None` once the body is destroyed. The newest additions are the four `ray_cast` tests, pinning the query contract white-box style: among two stacked boxes the **closest** hit wins; a miss and a ray-too-short both return `None` (the direction's magnitude is the ray's maximum distance — one case deliberately casts a normalized direction, the classic 1-meter-ray gotcha); and non-finite or zero-length inputs are rejected as `None` before Jolt is touched. Note what those tests *don't* do: they never call [`step`](#9-step-and-set_gravity). Jolt's broadphase contains a body the moment it is added, so spawn-then-query is legal in the same breath.
+- **In-crate unit tests** (bottom of `world.rs`) are *white-box*: they construct `BodyHandle` values directly through the private field, forging raw IDs to prove that invalid, unallocated, and **stale-generation** handles are rejected. The staleness test literally adds `1 << 23` to a destroyed body's raw ID, bumping the generation while keeping the index. A newer set of tripwires pins Jolt's *real* behavior where forging can't reach it: one spawns → destroys → spawns again to prove a **recycled slot** rejects its original handle; one demands **64 unique handles** from 64 spawns; one drops a world holding a **static, a kinematic, and a dynamic** body cleanly; and one clamps a **zero or negative substep count** to a single collision step instead of tripping a Jolt assert. The user-data test round-trips the payload through the public [`user_data`](#11-the-crud-methods) getter — and asserts `None` once the body is destroyed. The four `ray_cast` tests pin the query contract white-box style: among two stacked boxes the **closest** hit wins; a miss and a ray-too-short both return `None` (the direction's magnitude is the ray's maximum distance — one case deliberately casts a normalized direction, the classic 1-meter-ray gotcha); and non-finite or zero-length inputs are rejected as `None` before Jolt is touched. Note what those tests *don't* do: they never call [`step`](#9-step-and-set_gravity). Jolt's broadphase contains a body the moment it is added, so spawn-then-query is legal in the same breath. The [#8](https://github.com/ItsPouria/bolt/issues/8) damping tests extend the same white-box style to spawn validation: a **13-row truth table** for the `is_finite_and_non_negative` predicate (finiteness and sign, never magnitude — `-0.0` counts as zero, huge-but-finite damping is a user choice, `+inf` is what only the finiteness half catches), `None` rejections for **negative**, **NaN**, and **+inf** damping on either field at the `spawn_body` level, and one physics canary: two identically-launched bodies differing only in linear damping (Jolt's 0.05 vs 5.0) must decelerate at measurably different rates (ratio asserted at 0.25 against a physics reality of ~8%) — if the creation-settings write-through ever regressed to inheriting the default, both bodies would decay identically and the ratio would collapse toward 1. Unlike the raycast quartet, the canary does [`step`](#9-step-and-set_gravity) the world — half a simulated second, long enough for the decay gap to open.
 - **`bolt-core/tests/handles.rs`** is a separate crate that can *only* use the public API. It proves the contract from the outside: handles stay valid while their body lives, go dead after destroy, double-destroy reports `false`, `user_data` round-trips through the public API, a world at capacity reports `None` for the spawn rather than panicking, and cross-world handles never corrupt memory.
 
 ---

@@ -58,6 +58,8 @@ pub fn spawn_physics_bodies(
             &Collider,
             Option<&LinearVelocity>,
             Option<&AngularVelocity>,
+            Option<&LinearDamping>,
+            Option<&AngularDamping>,
             Option<&crate::components::ContinuousCollision>,
         ),
         (Or<(Added<RigidBody>, Added<Collider>)>, Without<JoltBody>),
@@ -78,14 +80,30 @@ let global = transform_helper
 let (scale, rotation, position) = global.to_scale_rotation_translation();
 ```
 
-Note the **scale** in the destructure: this is the global scale (parents included) that [`Collider::to_spec`](bolt-bevy-Components) will bake into the shape. Then the translated call:
+Note the **scale** in the destructure: this is the global scale (parents included) that [`Collider::to_spec`](bolt-bevy-Components) will bake into the shape. Then the optional components are deref'd into plain values — velocities defaulting to `Vec3::ZERO`, the damping components to `0.05` (their Jolt-faithful `Default`; `#[require]` normally guarantees presence, the fallback just mirrors it) — and the request is assembled:
 
 ```rust
-let body_id = physics_world.spawn_body(
-    entity, collider, scale, (position, rotation), rigidbody,
-    lin_vel, ang_vel, ccd.is_some(),
-);
+let lin_vel = linear_velocity.map(|v| **v).unwrap_or(Vec3::ZERO);
+let ang_vel = angular_velocity.map(|v| **v).unwrap_or(Vec3::ZERO);
+let lin_damp = linear_damping.map(|d| **d).unwrap_or(0.05);
+let ang_damp = angular_damping.map(|d| **d).unwrap_or(0.05);
+
+let body_id = physics_world.spawn_body(BodySpawnRequest {
+    entity,
+    collider,
+    scale,
+    position,
+    rotation,
+    rigidbody,
+    linear_velocity: lin_vel,
+    angular_velocity: ang_vel,
+    linear_damping: lin_damp,
+    angular_damping: ang_damp,
+    use_ccd: ccd.is_some(),
+});
 ```
+
+This call used to feed the wrapper's old positional signature; since [#8](https://github.com/ItsPouria/bolt/issues/8) it builds a [`BodySpawnRequest`](bolt-bevy-Wrapper-and-Plugin) — named fields, borrowed `&Collider`/`&RigidBody`, nothing cloned. Note what the damping slots *don't* do: there's no per-tick write-back for them. Damping is [read once, at spawn](bolt-bevy-Components); changing the component on an existing body does nothing until it respawns.
 
 **Success and failure paths:**
 
@@ -105,7 +123,7 @@ if let Some(id) = body_id {
 }
 ```
 
-On success: `JoltBody` inserted (the entity↔body link), plus [`StaticMarker`](bolt-bevy-Components) for statics. On failure (invalid collider dims, world at capacity), log, then *strip the physics components*. A `RigidBody`/`Collider` pair that silently has no body behind it would be confusing at best, and removing them also resets the lifecycle: if user code re-adds the components later, `Added` fires again and the spawn is deliberately retried. There's a unit test (`test_spawn_physics_bodies_failure`) pinning that a negative-extents entity ends up with no `JoltBody`.
+On success: `JoltBody` inserted (the entity↔body link), plus [`StaticMarker`](bolt-bevy-Components) for statics. On failure (invalid damping, invalid collider dims, world at capacity), log, then *strip the physics components*. A `RigidBody`/`Collider` pair that silently has no body behind it would be confusing at best, and removing them also resets the lifecycle: if user code re-adds the components later, `Added` fires again and the spawn is deliberately retried. There's a unit test (`test_spawn_physics_bodies_failure`) pinning that a negative-extents entity ends up with no `JoltBody`.
 
 **The flush barrier.** The `JoltBody` insertions are queued `Commands`; they don't exist yet. The [plugin](bolt-bevy-Wrapper-and-Plugin) schedules Bevy's built-in `ApplyDeferred` system immediately after `PhysicsSet::Spawn`:
 

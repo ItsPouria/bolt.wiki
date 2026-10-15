@@ -66,6 +66,20 @@ Both are plain [`LinearVelocity`/`AngularVelocity` components](bolt-bevy-Compone
 - **Writing** is how you apply impulses and drive kinematics: `apply_velocities` notices the `Changed` and pushes into Jolt before the next step.
 - **Reading** gives ground truth: after `sync_transforms`, the components hold what the engine *actually* produced (a landed box reads `0.0`, not its launch velocity), because the write-back uses `bypass_change_detection` to stay invisible to the change-detection system.
 
+### Damping: velocity that decays on its own
+
+Real crates don't slide forever: **damping** is a per-body drag that bleeds velocity over time. Jolt applies it as a simple exponential decay — `dv/dt = −c·v`, which integrates to `v(t) = v₀·e^(−d·t)` for linear velocity and `ω(t) = ω₀·e^(−d·t)` for spin. The unit is **inverse seconds** (the coefficient is a rate, not a force), and the law is scale-free: every second, a body retains `e^(−d)` of its speed.
+
+Two values cover most gameplay decisions:
+
+- **The default `0.05`** (Jolt's own, and Bolt's): gentle. After half a second a body retains `e^(−0.025)` ≈ **97.5%** of its speed — enough to settle stacks and stop endless micro-sliding without visibly slowing anything.
+- **`0.0`** disables damping entirely. Use it when gameplay math depends on velocities being exact: projectile arcs you compute by hand, aiming prediction, deterministic replays. Damping is a silent bias toward "slower than the formula says," so analytic code sets it to zero and applies its own drag if desired.
+
+Two Bolt-specific rules:
+
+- **Only dynamic bodies feel it.** Statics never move; kinematics are driven by your code and ignore it.
+- **It's read once, at spawn** — unlike the velocity components above, which are a live write-back channel. [`LinearDamping`/`AngularDamping`](bolt-bevy-Components) are consumed when the body is created (they're fields of core's [`BodySpawn`](bolt-core-World)); mutating the component afterward does nothing until the body respawns, because Jolt's C API at Bolt's pinned revision exposes no runtime damping setter. Values must be **finite and non-negative**: negative damping would *add* energy, and the world rejects it at spawn rather than tripping Jolt's assert ([the contract](bolt-core-World)).
+
 ---
 
 ## 4. CCD: Continuous Collision Detection
@@ -112,7 +126,7 @@ Two interactions worth knowing:
 
 ## 6. Units: the one convention Bolt never negotiates
 
-Jolt is tuned for **meters, kilograms, seconds**. All Bolt surfaces follow: positions and half-extents in meters, linear velocity in m/s, angular velocity in rad/s, gravity in m/s². If your game world uses different units, convert *at the boundary* (scale your `Transform`s). Feeding centimeters into a meter-tuned solver makes stacking twitchy and tunnels likely, and no amount of substeps fully fixes wrong units.
+Jolt is tuned for **meters, kilograms, seconds**. All Bolt surfaces follow: positions and half-extents in meters, linear velocity in m/s, angular velocity in rad/s, gravity in m/s², damping in 1/s. If your game world uses different units, convert *at the boundary* (scale your `Transform`s). Feeding centimeters into a meter-tuned solver makes stacking twitchy and tunnels likely, and no amount of substeps fully fixes wrong units.
 
 ---
 

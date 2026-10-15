@@ -16,7 +16,13 @@ First, two annotations you'll see on every component:
 #[non_exhaustive]
 #[derive(Component, Clone, Debug, Eq, PartialEq, Reflect)]
 #[reflect(Component)]
-#[require(Transform, LinearVelocity, AngularVelocity)]
+#[require(
+    Transform,
+    LinearVelocity,
+    AngularVelocity,
+    LinearDamping,
+    AngularDamping
+)]
 pub enum RigidBody {
     /// A dynamic body affected by forces, gravity, and impulses (e.g. crates, debris).
     Dynamic,
@@ -33,10 +39,18 @@ This is the mirror of `bolt-core`'s [`BodyType`](bolt-core-World); the wrapper `
 ### `#[require(…)]`: components that come along automatically
 
 ```rust
-#[require(Transform, LinearVelocity, AngularVelocity)]
+#[require(
+    Transform,
+    LinearVelocity,
+    AngularVelocity,
+    LinearDamping,
+    AngularDamping
+)]
 ```
 
-This is Bevy's **required components** mechanism: spawning an entity with a `RigidBody` automatically inserts `Transform`, `LinearVelocity`, and `AngularVelocity` too (unless you already added them). Why it's here: the [systems](bolt-bevy-Systems) assume these exist; the velocity sync systems query them as `Option<&LinearVelocity>`, and required components guarantee the common case is `Some` from the moment of spawning. What breaks without it: every user would have to remember `.insert(LinearVelocity::default())` or their velocities would silently never sync.
+This is Bevy's **required components** mechanism: spawning an entity with a `RigidBody` automatically inserts `Transform`, `LinearVelocity`, `AngularVelocity`, `LinearDamping`, and `AngularDamping` too (unless you already added them). Why it's here: the [systems](bolt-bevy-Systems) assume these exist; the velocity sync systems query them as `Option<&LinearVelocity>`, and required components guarantee the common case is `Some` from the moment of spawning. What breaks without it: every user would have to remember `.insert(LinearVelocity::default())` or their velocities would silently never sync.
+
+The two damping components are required for a subtler reason: `#[require]` inserts missing components via their `Default`. Both implement `Default` **explicitly** (not `derive`d) to return `0.05` — Jolt's own default. A derived `Default` would be `0.0`, and every existing scene would silently lose its damping. The explicit impl keeps bodies spawned without an explicit damping value behaving exactly as they did when they inherited Jolt's silent default.
 
 A minimal physics entity is therefore just:
 
@@ -48,7 +62,7 @@ commands.spawn((
 ));
 ```
 
-(`LinearVelocity` etc. arrive on their own.)
+(`LinearVelocity`, `LinearDamping`, and friends arrive on their own.)
 
 ---
 
@@ -167,7 +181,42 @@ One nuance: `sync_transforms` writes velocities *back* into these components eve
 
 ---
 
-## 5. `StaticMarker`: the sync filter
+## 5. `LinearDamping` / `AngularDamping`: spawn-time motion tuning
+
+```rust
+/// The linear (translational) damping of a rigid body, in inverse seconds.
+///
+/// Velocity decays exponentially as `v(t) = v₀·e^(−d·t)`: the default of
+/// `0.05` (Jolt's own) retains ~97.5% of a body's speed after half a second,
+/// while `0.0` leaves analytic gameplay code (projectile arcs, aiming,
+/// replays) exact. Only meaningful for dynamic bodies.
+///
+/// Read once at spawn — unlike the velocity components, changing this
+/// component after the body exists has no effect until the body is respawned
+/// (runtime damping control is pending an upstream JoltC API). Values must
+/// be finite and non-negative; the world rejects invalid ones at spawn.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Deref, DerefMut, Reflect)]
+#[reflect(Component)]
+pub struct LinearDamping(pub f32);
+
+impl Default for LinearDamping {
+    /// Jolt's own default, so bodies spawned without an explicit damping
+    /// value keep the behavior they previously inherited silently.
+    fn default() -> Self {
+        Self(0.05)
+    }
+}
+```
+
+`AngularDamping` is the rotational twin: same `f32` newtype, same exponential law (`ω(t) = ω₀·e^(−d·t)`), same default, same rules.
+
+These follow the [velocity-component pattern](#4-linearvelocity--angularvelocity-user-facing-motion-control) — newtype, public `.0`, `Deref`/`DerefMut`, reflected — **but not its behavior**. The velocity components are a live write-back channel (`apply_velocities` reads them every tick); the damping components are **read exactly once, at spawn**, alongside [CCD](#7-continuouscollision-the-ccd-opt-in) and the collider's scale. Setting `LinearDamping(0.0)` on an entity whose body already exists does nothing: the value is consumed when the [`BodySpawn`](bolt-core-World) is assembled and Jolt has no runtime damping API at Bolt's pinned `joltc-sys` revision (no `JPC_*Damping` functions exist upstream — filed deliberately deferred, a documented option rather than planned work). To change a body's damping today, respawn it.
+
+The other sharp edge is the **explicit `Default`**: it returns `0.05`, Jolt's own default, rather than the derived `0.0` — because `#[require]` fills in missing components via `Default`, a derived impl would silently un-damp every existing scene. That's also why the [spawn system](bolt-bevy-Systems) falls back to `0.05` if the component is somehow absent. The physics itself — decay law, units (1/s), when `0.0` is the right call — is in [Physics Concepts](Physics-Concepts); the world-side validation (finite and non-negative, rejected with `None` at spawn) is on the [world page](bolt-core-World).
+
+---
+
+## 6. `StaticMarker`: the sync filter
 
 ```rust
 /// A marker component used to efficiently filter out static bodies from transform synchronization.
@@ -180,7 +229,7 @@ A **marker component**: it carries no data and exists purely to be matched on. I
 
 ---
 
-## 6. `ContinuousCollision`: the CCD opt-in
+## 7. `ContinuousCollision`: the CCD opt-in
 
 ```rust
 /// Enables Continuous Collision Detection (CCD) for a dynamic rigid body.
@@ -194,7 +243,7 @@ pub struct ContinuousCollision;
 
 Another marker. Its presence at spawn time sets `BodySpawn.use_ccd = true`, which maps to Jolt's `JPC_MOTION_QUALITY_LINEAR_CAST` instead of discrete motion quality (the mapping happens in [`spawn_body`](bolt-core-World)). For what tunneling is and when you need CCD, see [Physics Concepts](Physics-Concepts). The one-line version: a bullet moving 1000 m/s steps 16 m per frame at 60 Hz and passes straight through a 0.1 m wall between frames; CCD sweeps the motion continuously instead.
 
-Note it's read **once, at spawn** (`Added<RigidBody>` query): adding the marker to an existing body doesn't retroactively enable CCD.
+Note it's read **once, at spawn** (`Added<RigidBody>` query): adding the marker to an existing body doesn't retroactively enable CCD. It now shares that lifecycle with the [`LinearDamping`/`AngularDamping`](#5-lineardamping--angulardamping-spawn-time-motion-tuning) components — the "consumed at spawn" family also covers the collider's scale.
 
 ---
 
@@ -202,10 +251,12 @@ Note it's read **once, at spawn** (`Added<RigidBody>` query): adding the marker 
 
 | Component | You add it? | Purpose |
 |---|---|---|
-| `RigidBody` | ✅ required | Motion type: `Dynamic` / `Static` / `Kinematic`; auto-requires `Transform`, `LinearVelocity`, `AngularVelocity` |
+| `RigidBody` | ✅ required | Motion type: `Dynamic` / `Static` / `Kinematic`; auto-requires `Transform`, `LinearVelocity`, `AngularVelocity`, `LinearDamping`, `AngularDamping` |
 | `Collider` | ✅ required | Local-space shape; scale baked at spawn |
-| `LinearVelocity` | optional (auto-inserted) | m/s; write to move/drive the body |
-| `AngularVelocity` | optional (auto-inserted) | rad/s; write to spin the body |
+| `LinearVelocity` | optional (auto-inserted) | m/s; write any time — synced to Jolt via change detection |
+| `AngularVelocity` | optional (auto-inserted) | rad/s; write any time — synced to Jolt via change detection |
+| `LinearDamping` | optional (auto-inserted) | 1/s; set **before spawn** — read once, later changes ignored until respawn |
+| `AngularDamping` | optional (auto-inserted) | 1/s; same read-at-spawn lifecycle, for spin decay |
 | `ContinuousCollision` | optional | Enable CCD at spawn |
 | `JoltBody` | ❌ Bolt inserts it | The entity ↔ handle link; read `.handle()` |
 | `StaticMarker` | ❌ Bolt inserts it | Excludes statics from transform sync |
