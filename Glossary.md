@@ -56,7 +56,7 @@ A small rounding Jolt applies to box/cylinder edges (Bolt hardcodes 0.05 m) that
 
 ### Damping (linear / angular)
 
-A per-body drag that decays velocity exponentially: `v(t) = v₀·e^(−d·t)`, coefficient in **1/s**. Jolt's default `0.05` retains ~97.5% of a body's speed after half a second; `0.0` keeps analytic gameplay math exact. Bolt exposes it as the [`LinearDamping`/`AngularDamping` components](bolt-bevy-Components), **read once at spawn** (runtime mutation awaits an upstream JoltC API); the world rejects non-finite or negative values rather than tripping Jolt's assert ([contract](bolt-core-World), [physics](Physics-Concepts)). *What breaks without the validation:* negative damping adds energy, and Jolt's own assert on it is a debug-build process abort.
+A per-body drag that decays velocity exponentially: `v(t) = v₀·e^(−d·t)`, coefficient in **1/s**. Jolt's default `0.05` retains ~97.5% of a body's speed after half a second; `0.0` keeps analytic gameplay math exact. Bolt exposes it as the [`LinearDamping`/`AngularDamping` components](bolt-bevy-Components), **read once at spawn** (runtime mutation awaits [an upstream JoltC API](https://github.com/SecondHalfGames/JoltC/issues/28)); the world rejects non-finite or negative values rather than tripping Jolt's assert ([contract](bolt-core-World), [physics](Physics-Concepts)). *What breaks without the validation:* negative damping adds energy, and Jolt's own assert on it is a debug-build process abort.
 
 ### Dense table
 
