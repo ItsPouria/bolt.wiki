@@ -42,6 +42,7 @@ This is the engine-agnostic input vocabulary of the factory: bolt-bevy's `Collid
 
 ```rust
 pub fn create(&self) -> Option<*mut JPC_Shape> {
+    ensure_jolt_initialized();
     match self {
         ShapeSpec::Box { half_extents } => create_box_shape(*half_extents),
         ShapeSpec::Sphere { radius } => create_sphere_shape(*radius),
@@ -51,7 +52,7 @@ pub fn create(&self) -> Option<*mut JPC_Shape> {
 }
 ```
 
-A pure dispatch to the four `pub(crate)` constructors. A representative one is `create_box_shape`:
+Calls `ensure_jolt_initialized()` to ensure Jolt's global factory and allocators are initialized even if shapes are built ahead of `PhysicsWorld::new`, then dispatches to the four `pub(crate)` constructors. A representative one is `create_box_shape`:
 
 ```rust
 pub(crate) fn create_box_shape(half_extents: Vec3) -> Option<*mut JPC_Shape> {
