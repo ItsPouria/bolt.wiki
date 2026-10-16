@@ -96,6 +96,7 @@ Each variant documents its scaling policy inline, on the variant itself:
 
 ```rust
 pub(crate) fn to_spec(&self, scale: Vec3) -> ShapeSpec {
+    let scale = scale.abs();
     match self {
         Collider::Box { half_extents } => ShapeSpec::Box {
             half_extents: *half_extents * scale,
@@ -115,7 +116,7 @@ pub(crate) fn to_spec(&self, scale: Vec3) -> ShapeSpec {
 }
 ```
 
-This is the single place where Bevy-flavored geometry becomes physics-flavored geometry, and it is [decision 5](Architecture): **the entity scale is multiplied in here, once, and `bolt-core` never sees a transform**. The produced `ShapeSpec` carries final, baked dimensions; the physics world builds exactly that shape and holds no opinion about where it came from.
+This is the single place where Bevy-flavored geometry becomes physics-flavored geometry, and it is [decision 5](Architecture): **the entity scale is multiplied in here, once, and `bolt-core` never sees a transform**. Applying `scale.abs()` ensures negative scale factors (e.g. from mirrored or flipped entities) yield positive shape extents rather than triggering shape construction rejection. The produced `ShapeSpec` carries final, baked dimensions; the physics world builds exactly that shape and holds no opinion about where it came from.
 
 Why this design? Alternative: pass a scale (or full transform) into `bolt-core` and let it scale shapes at construction. That would drag transform semantics, and eventually hierarchy questions, into the engine-agnostic crate, and it would mean core owns a policy (max-element for spheres, etc.) that is really an engine presentation concern. Keeping it in `to_spec` means core stays pure data-in/data-out, and the scaling policy is documented where users read it: on the `Collider` variants.
 
