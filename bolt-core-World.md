@@ -318,6 +318,9 @@ pub fn step(&mut self, delta_time: f32, collision_steps: i32) {
 
 ```rust
 pub fn set_gravity(&mut self, gravity: Vec3) {
+    if !gravity.is_finite() {
+        return;
+    }
     // SAFETY: `physics_system.raw()` returns a valid pointer to the initialized
     // JPC_PhysicsSystem. The JPC_Vec3 struct is correctly initialized with padding.
     unsafe {
@@ -333,7 +336,7 @@ pub fn set_gravity(&mut self, gravity: Vec3) {
 }
 ```
 
-glam's `Vec3` and Jolt's `JPC_Vec3` have the same three leading `f32`s but not the same type, so each field is copied across, with `_w: 0.0` explicitly zeroing Jolt's SIMD padding (leaving it uninitialized would be undefined behavior in C++). This hand-marshalling is [decision 3](Architecture): it was historically forced by a glam version mismatch between Bevy and `rolt` and is now a documented cleanup opportunity.
+glam's `Vec3` and Jolt's `JPC_Vec3` have the same three leading `f32`s but not the same type, so each field is copied across (after guarding against non-finite vectors), with `_w: 0.0` explicitly zeroing Jolt's SIMD padding (leaving it uninitialized would be undefined behavior in C++). This hand-marshalling is [decision 3](Architecture): it was historically forced by a glam version mismatch between Bevy and `rolt` and is now a documented cleanup opportunity.
 
 ---
 
@@ -341,20 +344,27 @@ glam's `Vec3` and Jolt's `JPC_Vec3` have the same three leading `f32`s but not t
 
 The full method assembles a `JPC_BodyCreationSettings` from the parameter object. The interesting parts:
 
-**Validation before anything reaches Jolt.** The method opens with the damping guard — the crate's first scalar-input validation at spawn:
+**Validation before anything reaches Jolt.** The method opens by validating damping, pose, and initial velocities before touching FFI:
 
 ```rust
 // Damping must be finite and non-negative: Jolt asserts on negative
 // damping (a debug-build process abort), and negative damping adds
 // energy — always a bug, never a tuning choice.
+// Positions and velocities must be finite, and rotations must be
+// finite and normalized (Jolt asserts IsNormalized() in debug builds).
 if !is_finite_and_non_negative(spawn.linear_damping)
     || !is_finite_and_non_negative(spawn.angular_damping)
+    || !spawn.position.is_finite()
+    || !spawn.rotation.is_finite()
+    || !spawn.rotation.is_normalized()
+    || !spawn.linear_velocity.is_finite()
+    || !spawn.angular_velocity.is_finite()
 {
     return None;
 }
 ```
 
-`is_finite_and_non_negative` is a private two-line predicate (`value.is_finite() && value >= 0.0`), and *both halves are load-bearing*: `>= 0.0` alone already rejects `NaN` (every comparison with `NaN` is false) but would accept `f32::INFINITY`, which would freeze a body on its first step — only the finiteness half catches that. The rationale for rejecting at all: Jolt's `MotionProperties` asserts damping ≥ 0, so a negative value is a debug-build process abort, and negative damping *adds* energy. The helper's doc comment nominates the predicate as the shared rule for friction when it is exposed (Jolt asserts non-negative there too); restitution will **not** reuse it, because restitution clamps instead of rejecting. Scope note, kept honest: today this validates exactly damping plus the shape — non-finite positions, rotations, or velocities still pass through ([#7](https://github.com/ItsPouria/bolt/issues/7)).
+`is_finite_and_non_negative` is a private two-line predicate (`value.is_finite() && value >= 0.0`), and *both halves are load-bearing*: `>= 0.0` alone already rejects `NaN` (every comparison with `NaN` is false) but would accept `f32::INFINITY`, which would freeze a body on its first step — only the finiteness half catches that. The rationale for rejecting at all: Jolt's `MotionProperties` asserts damping ≥ 0, so a negative value is a debug-build process abort, and negative damping *adds* energy. The helper's doc comment nominates the predicate as the shared rule for friction when it is exposed (Jolt asserts non-negative there too); restitution will **not** reuse it, because restitution clamps instead of rejecting. Likewise, `position`, `linear_velocity`, and `angular_velocity` are checked for finiteness, and `rotation` is checked for both finiteness and normalization (`is_normalized()`) because Jolt asserts `inRotation.IsNormalized()` in debug builds.
 
 **Motion type and quality from the enum:**
 
@@ -423,7 +433,7 @@ let handle = BodyHandle(BodyId::new(body_id));
 Some(handle)
 ```
 
-Failure modes are `None`, not panics: invalid damping (either field non-finite or negative — [rejected up front](#10-spawn_body-from-bodyspawn-to-a-live-body)), shape build failure, or world-at-capacity all return `None` (bolt-bevy logs and strips the components; see [Systems](bolt-bevy-Systems)). Success writes the *full raw ID* (index + generation) into the slot and stores the user data in the parallel table, the ledger entry that makes every future `is_valid` call work.
+Failure modes are `None`, not panics: invalid damping (either field non-finite or negative), non-finite pose or velocity, unnormalized rotation ([all rejected up front](#10-spawn_body-from-bodyspawn-to-a-live-body)), shape build failure, or world-at-capacity all return `None` (bolt-bevy logs and strips the components; see [Systems](bolt-bevy-Systems)). Success writes the *full raw ID* (index + generation) into the slot and stores the user data in the parallel table, the ledger entry that makes every future `is_valid` call work.
 
 ---
 
@@ -450,7 +460,7 @@ pub fn is_active(&self, handle: BodyHandle) -> bool {
 
 ```rust
 pub fn set_linear_velocity(&mut self, handle: BodyHandle, linear_velocity: Vec3) {
-    if !self.is_valid(handle) {
+    if !self.is_valid(handle) || !linear_velocity.is_finite() {
         return;
     }
     // SAFETY: We verify the body ID is valid and added before mutating its state.
@@ -466,9 +476,9 @@ pub fn set_linear_velocity(&mut self, handle: BodyHandle, linear_velocity: Vec3)
 
 The template, always in this order:
 
-1. **`is_valid(handle)`**: reject unknown/destroyed/stale handles. Queries return `None`/`false`; setters are silent no-ops; `destroy_body` returns `false`.
+1. **`is_valid(handle)` & input finiteness/normalization check**: reject unknown/destroyed/stale handles, and reject non-finite inputs (`!val.is_finite()`, plus `!rotation.is_normalized()` for rotations) before touching FFI to prevent NaN poisoning or debug-build asserts from aborting or destabilizing Jolt. Queries return `None`/`false`; setters are silent no-ops; `destroy_body` returns `false`.
 2. **`IsAdded` re-check**: a second, engine-side confirmation that the body is actually in the simulation. (Historically this guarded against a body removed through the old `physics_system()` escape hatch without going through the slot table. That hatch is gone from public code, but the check stays as defense in depth: it would catch any internal desync between the slot table and Jolt itself, and it lives on until the [issue #6](https://github.com/ItsPouria/bolt/issues/6) hot-path cleanup decides its fate.)
-3. **The `unsafe` FFI call**, with a SAFETY comment whose justification is always the same two facts: the handle was validated against the slot table, and the added-check passed.
+3. **The `unsafe` FFI call**, with a SAFETY comment whose justification is always the same two facts: the handle was validated against the slot table, and the added-check passed. (Note: `user_data` bypasses FFI entirely, returning `self.user_data[index]` lock-free in $\mathcal{O}(1)$).
 
 The full method set:
 
@@ -478,11 +488,11 @@ The full method set:
 | `get_transform` | `(&self, BodyHandle) -> Option<(Vec3, Quat)>` | `None` |
 | `get_linear_velocity` | `(&self, BodyHandle) -> Option<Vec3>` | `None` |
 | `get_angular_velocity` | `(&self, BodyHandle) -> Option<Vec3>` | `None` |
-| `user_data` | `(&self, BodyHandle) -> Option<u64>` | `None` |
+| `user_data` | `(&self, BodyHandle) -> Option<u64>` | `None` ($\mathcal{O}(1)$ lock-free direct array read) |
 | `ray_cast` | `(&self, Vec3, Vec3) -> Option<RayHit>` | `None` (no handle input: miss, invalid input, or hit that fails slot-table validation) |
-| `set_position_and_rotation` | `(&mut self, BodyHandle, Vec3, Quat)` | no-op (wakes the body: passes `JPC_ACTIVATION_ACTIVATE`) |
-| `set_linear_velocity` | `(&mut self, BodyHandle, Vec3)` | no-op |
-| `set_angular_velocity` | `(&mut self, BodyHandle, Vec3)` | no-op |
+| `set_position_and_rotation` | `(&mut self, BodyHandle, Vec3, Quat)` | no-op on stale handle, non-finite pose, or unnormalized rotation (wakes the body: passes `JPC_ACTIVATION_ACTIVATE`) |
+| `set_linear_velocity` | `(&mut self, BodyHandle, Vec3)` | no-op on stale handle or non-finite vector |
+| `set_angular_velocity` | `(&mut self, BodyHandle, Vec3)` | no-op on stale handle or non-finite vector |
 | `destroy_body` | `(&mut self, BodyHandle) -> bool` | `false` |
 
 `set_position_and_rotation` is a **teleport**: it moves the body instantly (no interpolation, no collision response for the transit) and forcefully wakes it, which is why bolt-bevy's [user-transform system](bolt-bevy-Systems) uses exactly this call when *you* move an entity.
