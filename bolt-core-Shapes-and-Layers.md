@@ -41,7 +41,7 @@ This is the engine-agnostic input vocabulary of the factory: bolt-bevy's `Collid
 ### Building: `create()`
 
 ```rust
-pub fn create(&self) -> Option<*mut JPC_Shape> {
+pub(crate) fn create(&self) -> Option<*mut JPC_Shape> {
     ensure_jolt_initialized();
     match self {
         ShapeSpec::Box { half_extents } => create_box_shape(*half_extents),
@@ -52,11 +52,12 @@ pub fn create(&self) -> Option<*mut JPC_Shape> {
 }
 ```
 
-Calls `ensure_jolt_initialized()` to ensure Jolt's global factory and allocators are initialized even if shapes are built ahead of `PhysicsWorld::new`, then dispatches to the four `pub(crate)` constructors. A representative one is `create_box_shape`:
+Calls `ensure_jolt_initialized()` to ensure Jolt's global factory and allocators are initialized even if shapes are built ahead of `PhysicsWorld::new`, then dispatches to the four `pub(crate)` constructors. `create` itself is `pub(crate)` so raw `joltc-sys` shape pointers stay inside `bolt-core`. A representative constructor is `create_box_shape`:
 
 ```rust
 pub(crate) fn create_box_shape(half_extents: Vec3) -> Option<*mut JPC_Shape> {
-    if !half_extents.is_finite() || half_extents.min_element() <= 0.0 {
+    let min_extent = half_extents.min_element();
+    if !half_extents.is_finite() || min_extent <= 0.0 {
         return None;
     }
 
@@ -70,7 +71,7 @@ pub(crate) fn create_box_shape(half_extents: Vec3) -> Option<*mut JPC_Shape> {
             z: half_extents.z,
             _w: 0.0,
         },
-        ConvexRadius: 0.05,
+        ConvexRadius: DEFAULT_CONVEX_RADIUS.min(min_extent),
         ..Default::default()
     };
 
@@ -90,10 +91,10 @@ pub(crate) fn create_box_shape(half_extents: Vec3) -> Option<*mut JPC_Shape> {
 
 Anatomy of the FFI call:
 
-- **Validation first** (`is_finite` catches NaN/∞; `min_element() <= 0.0` catches zero and negative extents).
+- **Validation first** (`is_finite` catches NaN/∞; `min_extent <= 0.0` catches zero and negative extents).
 - **Out-pointers**: the C API receives `&mut shape` and `&mut err`: "return slots" it fills in. Either a shape pointer or an error string comes back, never both.
 - **The SAFETY comment** justifies three things: the settings struct is fully initialized (no uninitialized C++ reads), the two out-pointers are valid write targets, and the error path frees the string (see below).
-- **`ConvexRadius: 0.05`**: box and cylinder apply a 0.05 m convex radius, slightly rounding edges to improve collision-detection stability (sharp edges are a classic source of jitter and solver instability).
+- **`ConvexRadius: DEFAULT_CONVEX_RADIUS.min(...)`**: box and cylinder apply up to a 0.05 m convex radius (clamped down to the smallest extent/radius for thin primitives so Jolt's `min_extent >= ConvexRadius` invariant holds), slightly rounding edges to improve collision-detection stability (sharp edges are a classic source of jitter and solver instability). The constant is `DEFAULT_CONVEX_RADIUS: f32 = 0.05`, and the clamp is intentionally **inclusive** — a 0.03 m half-extent yields a convex radius of exactly 0.03 m, which Jolt accepts. Before the clamp, any dimension under 0.05 m failed shape construction outright; `test_create_thin_box_and_cylinder_shapes_succeed` pins the boundary with a 1.0 × 0.01 × 1.0 m box and a 0.01/0.02 m cylinder, both of which must build.
 
 Validation strictness varies per shape, matching what Jolt will accept:
 

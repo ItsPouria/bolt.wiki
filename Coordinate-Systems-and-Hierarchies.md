@@ -85,7 +85,7 @@ Bolt implements two-way coordinate translation in `bolt-bevy/src/systems.rs`:
 > **Note (0.2.0):** the code below reflects the current API. Bodies are addressed by opaque `BodyHandle`s (wrapped in the `JoltBody` component), collider scale is baked into the shape at spawn from the entity's *global* transform, and the physics world is a thin Bevy resource delegating to `bolt-core`. The math hasn't changed; only the plumbing around it.
 
 ### Phase 1: Spawning Physics Bodies in World Space
-When a new entity with a `RigidBody` or `Collider` is spawned, Bolt computes its true world-space transform on demand with Bevy's `TransformHelper` (so children inherit their parents' positioning), bakes the global scale into the collider, and spawns the body:
+When an entity with a `RigidBody` or `Collider` is spawned — or an existing one's is mutated (which respawns the body) — Bolt computes its true world-space transform on demand with Bevy's `TransformHelper` (so children inherit their parents' positioning), bakes the global scale into the collider, and spawns the body:
 
 ```rust
 // bolt-bevy/src/systems.rs
@@ -97,13 +97,14 @@ pub fn spawn_physics_bodies(
             Entity,
             &RigidBody,
             &Collider,
+            Option<&JoltBody>,
             Option<&LinearVelocity>,
             Option<&AngularVelocity>,
             Option<&LinearDamping>,
             Option<&AngularDamping>,
             Option<&crate::components::ContinuousCollision>,
         ),
-        (Or<(Added<RigidBody>, Added<Collider>)>, Without<JoltBody>),
+        Or<(Changed<RigidBody>, Changed<Collider>)>,
     >,
     transform_helper: bevy::transform::helper::TransformHelper,
     mut physics_world: ResMut<PhysicsWorld>,
@@ -112,6 +113,7 @@ pub fn spawn_physics_bodies(
         entity,
         rigidbody,
         collider,
+        existing_body,
         linear_velocity,
         angular_velocity,
         linear_damping,
@@ -119,13 +121,20 @@ pub fn spawn_physics_bodies(
         ccd,
     ) in query.iter()
     {
+        // Capture the Jolt-side velocity before any teardown so a respawn
+        // stays velocity-continuous even when the entity carries no
+        // `LinearVelocity`/`AngularVelocity` components.
+        let (fallback_lin_vel, fallback_ang_vel) = existing_body
+            .and_then(|old| physics_world.get_linear_and_angular_velocity(old.0))
+            .unwrap_or((Vec3::ZERO, Vec3::ZERO));
+
         let global = transform_helper
             .compute_global_transform(entity)
             .unwrap_or(GlobalTransform::IDENTITY);
         let (scale, rotation, position) = global.to_scale_rotation_translation();
 
-        let lin_vel = linear_velocity.map(|v| **v).unwrap_or(Vec3::ZERO);
-        let ang_vel = angular_velocity.map(|v| **v).unwrap_or(Vec3::ZERO);
+        let lin_vel = linear_velocity.map(|v| **v).unwrap_or(fallback_lin_vel);
+        let ang_vel = angular_velocity.map(|v| **v).unwrap_or(fallback_ang_vel);
         let lin_damp = linear_damping.map(|d| **d).unwrap_or(0.05);
         let ang_damp = angular_damping.map(|d| **d).unwrap_or(0.05);
 
@@ -143,20 +152,40 @@ pub fn spawn_physics_bodies(
             use_ccd: ccd.is_some(),
         });
 
-        if let Some(id) = body_id {
-            let mut entity_cmds = commands.entity(entity);
-            entity_cmds.insert(JoltBody(id));
-            if *rigidbody == RigidBody::Static {
-                entity_cmds.insert(StaticMarker);
-            } else {
-                entity_cmds.remove::<StaticMarker>();
+        match body_id {
+            Some(id) => {
+                // Destroy the previous body only after its replacement exists:
+                // a failed respawn must never tear down a working body.
+                if let Some(old_body) = existing_body {
+                    physics_world.destroy_body(old_body.0);
+                }
+                let mut entity_cmds = commands.entity(entity);
+                entity_cmds.insert(JoltBody(id));
+                if *rigidbody == RigidBody::Static {
+                    entity_cmds.insert(StaticMarker);
+                } else {
+                    entity_cmds.remove::<StaticMarker>();
+                }
             }
-        } else {
-            error!("Failed to spawn physics body for entity {:?}", entity);
-            commands
-                .entity(entity)
-                .remove::<RigidBody>()
-                .remove::<Collider>();
+            None if existing_body.is_some() => {
+                // A mutation was rejected (e.g. an invalid collider). Keep the
+                // last-known-good body and components so the entity keeps
+                // simulating; fixing the component later triggers another
+                // `Changed<...>`-driven respawn attempt.
+                warn!(
+                    "Failed to respawn physics body for entity {:?}; keeping the previous body",
+                    entity
+                );
+            }
+            None => {
+                warn!(
+                    "Failed to spawn physics body for entity {:?}; removing RigidBody and Collider",
+                    entity
+                );
+                commands
+                    .entity(entity)
+                    .remove::<(RigidBody, Collider, JoltBody, StaticMarker)>();
+            }
         }
     }
 }
@@ -167,7 +196,7 @@ The world-space `position`/`rotation` go straight into the [`BodySpawnRequest`](
 ---
 
 ### Phase 2: Synchronizing Transforms Back to Bevy (`sync_transforms`)
-After Jolt advances time during `FixedUpdate`, Bolt writes Jolt's results back to Bevy. The hierarchy branch below is the inverse-affine trick; the full system also epsilon-guards every write (to avoid dirtying unchanged bodies) and syncs velocities with change detection bypassed:
+After Jolt advances time during `FixedUpdate`, Bolt writes Jolt's results back to Bevy. The hierarchy branch below is the inverse-affine trick; the full system also stamps its run tick into `LastPhysicsSyncTick` (so engine writes are recognizable downstream), gates each body on `is_active` (asleep ⇒ zero the velocities, touch nothing else), epsilon-guards every write (to avoid dirtying unchanged bodies), and syncs velocities with change detection bypassed:
 
 ```rust
 // bolt-bevy/src/systems.rs
@@ -186,8 +215,30 @@ pub fn sync_transforms(
     >,
     parents: Query<&GlobalTransform>,
     physics_world: Res<PhysicsWorld>,
+    last_sync_tick: Option<ResMut<LastPhysicsSyncTick>>,
+    system_change_tick: bevy::ecs::system::SystemChangeTick,
 ) {
+    if let Some(mut sync_tick) = last_sync_tick {
+        sync_tick.0 = Some(system_change_tick.this_run());
+    }
+
     for (mut transform, child_of, body, lin_vel, ang_vel) in query.iter_mut() {
+        // Inactive (asleep) bodies: zero the velocity components silently and
+        // skip the transform write-back entirely.
+        if !physics_world.is_active(body.0) {
+            if let Some(mut velocity) = lin_vel {
+                if velocity.0 != Vec3::ZERO {
+                    velocity.bypass_change_detection().0 = Vec3::ZERO;
+                }
+            }
+            if let Some(mut velocity) = ang_vel {
+                if velocity.0 != Vec3::ZERO {
+                    velocity.bypass_change_detection().0 = Vec3::ZERO;
+                }
+            }
+            continue;
+        }
+
         if let Some((world_pos, world_rot)) = physics_world.get_transform(body.0) {
             const POS_EPSILON_SQ: f32 = 1e-6;
             const ROT_EPSILON: f32 = 1e-5;
@@ -213,18 +264,19 @@ pub fn sync_transforms(
                 }
             }
 
-            if let Some(mut velocity) = lin_vel {
-                if let Some(jolt_vel) = physics_world.get_linear_velocity(body.0) {
-                    if velocity.0 != jolt_vel {
-                        velocity.bypass_change_detection().0 = jolt_vel;
+            if lin_vel.is_some() || ang_vel.is_some() {
+                if let Some((jolt_lin_vel, jolt_ang_vel)) =
+                    physics_world.get_linear_and_angular_velocity(body.0)
+                {
+                    if let Some(mut velocity) = lin_vel {
+                        if velocity.0 != jolt_lin_vel {
+                            velocity.bypass_change_detection().0 = jolt_lin_vel;
+                        }
                     }
-                }
-            }
-
-            if let Some(mut velocity) = ang_vel {
-                if let Some(jolt_vel) = physics_world.get_angular_velocity(body.0) {
-                    if velocity.0 != jolt_vel {
-                        velocity.bypass_change_detection().0 = jolt_vel;
+                    if let Some(mut velocity) = ang_vel {
+                        if velocity.0 != jolt_ang_vel {
+                            velocity.bypass_change_detection().0 = jolt_ang_vel;
+                        }
                     }
                 }
             }
@@ -237,8 +289,10 @@ Details worth noticing:
 
 - `body.0` is the entity's opaque [`BodyHandle`](bolt-core-World) (inside the `JoltBody` component); the world validates it on every call, so a despawned entity's handle returns `None` rather than touching a recycled body.
 - Statics are excluded by `Without<StaticMarker>`: their transforms never sync, so user repositioning of scenery isn't clobbered.
-- The write-back skips sub-epsilon changes, so resting (sleeping) bodies don't generate change-detection noise every tick.
-- The velocity write-back uses `bypass_change_detection()` so physics-produced velocities don't masquerade as user edits ([full pipeline](bolt-bevy-Systems)).
+- The tick stamp into `LastPhysicsSyncTick` at the top is what lets [`apply_user_transforms`](bolt-bevy-Systems) recognize these writes as engine output rather than user teleports.
+- The `is_active` gate: a sleeping body's ground truth is "not moving," so its velocities are zeroed (change-detection bypassed, so the zeroing doesn't echo back into Jolt) and its transform is left alone.
+- The write-back skips sub-epsilon changes, so resting (awake-but-still) bodies don't generate change-detection noise every tick.
+- The velocity write-back reads both components through one combined `get_linear_and_angular_velocity` call — a single body-lock acquisition — and uses `bypass_change_detection()` so physics-produced velocities don't masquerade as user edits ([full pipeline](bolt-bevy-Systems)).
 
 ---
 

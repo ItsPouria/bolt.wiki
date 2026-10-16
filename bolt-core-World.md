@@ -20,12 +20,9 @@ const BODY_INDEX_MASK: u32 = 0x007f_ffff;
 
 Every Jolt body has an ID. It is not a plain number; it is **two numbers packed into 32 bits**:
 
-```mermaid
-packet-beta
-    0-22: "index (23 bits)"
-    23-30: "sequence (8 bits)"
-    31: "unused (1 bit)"
-```
+| Bits 31 | Bits 23..=30 (8 bits) | Bits 0..=22 (23 bits) |
+|---|---|---|
+| `unused` (1 bit) | `sequence` (generation counter) | `index` (`0..=8,388,607`) |
 
 Reading a raw ID with `raw & BODY_INDEX_MASK` keeps the index bits and discards the rest; the sequence bits ride along in the ID untouched, which is what lets stale handles be detected.
 
@@ -61,9 +58,9 @@ temp_allocator_size_mb: 10,
 
 What each field does:
 
-- **`max_bodies`** sizes Jolt's internal body storage. It is a hard cap, *not* a preallocation of that magnitude: you can set it high without paying the memory up front. It also sizes Bolt's slot tables ([§6](#6-is_valid-and-the-slot-table)), which *are* preallocated (~40 KB for the ID table at the default; the parallel `user_data` table adds ~80 KB). It is also the one field [`new`](#7-new-construction) validates: the legal range is **1..=8,388,608**, and anything else panics with an explanatory message *before* Jolt is touched — `max_bodies: 0` used to abort the process (SIGABRT, no output) inside `PhysicsSystem::Init`. The neighbors need no guard: `max_body_pairs`/`max_contact_constraints` are legal at `0` (probed — construction and drop survive).
+- **`max_bodies`** sizes Jolt's internal body storage. It is a hard cap, *not* a preallocation of that magnitude: you can set it high without paying the memory up front. It also sizes Bolt's slot tables ([§6](#6-is_valid-and-the-slot-table)), which *are* preallocated (~40 KB for the ID table at the default; the parallel `user_data` table adds ~80 KB). It is one of the two fields [`new`](#7-new-construction) validates (the other is `num_threads`, below): the legal range is **1..=8,388,608**, and anything else panics with an explanatory message *before* Jolt is touched — `max_bodies: 0` used to abort the process (SIGABRT, no output) inside `PhysicsSystem::Init`. The neighbors need no guard: `max_body_pairs`/`max_contact_constraints` are legal at `0` (probed — construction and drop survive).
 - **`max_body_pairs`** / **`max_contact_constraints`** cap how many potentially-colliding pairs and contact constraints Jolt will process/solve in a single step. Exceeding them doesn't crash the sim; Jolt ignores the overflow (bodies just fail to collide/constrain that step).
-- **`num_threads: -1`** asks Jolt's job system for one worker thread per logical core. Any positive number pins the count.
+- **`num_threads: -1`** asks Jolt's job system for one worker thread per logical core. Any positive number pins the count. It's the second validated field: anything below `-1` (say `-2`) is rejected by a readable Rust assert *before* the value reaches `JobSystemThreadPool`, which would otherwise abort or misbehave inside Jolt's initialization (pinned by `test_invalid_num_threads_panics_readably`).
 - **`temp_allocator_size_mb`** sizes the scratch allocator Jolt consumes during each `update`. The docs' rule of thumb: roughly 10 MB per few hundred active bodies.
 
 ---
@@ -225,6 +222,11 @@ pub fn new(config: WorldConfig) -> Self {
         config.max_bodies,
         JOLT_MAX_BODIES,
     );
+    assert!(
+        config.num_threads >= -1,
+        "num_threads must be -1 (auto) or non-negative, got {}",
+        config.num_threads,
+    );
     ensure_jolt_initialized();
     let mut physics_system = PhysicsSystem::new();
 
@@ -241,7 +243,7 @@ pub fn new(config: WorldConfig) -> Self {
 
 Steps, in order:
 
-1. **Validate `max_bodies` before any FFI work**: `0` and values above `JOLT_MAX_BODIES` (8,388,608 — the derivation is in [§1](#1-two-constants-you-must-understand-first)) panic with a message that explains why, because both would otherwise abort the process inside Jolt's `PhysicsSystem::Init` with no output at all. That is probed history, not folklore: `max_bodies: 0` died with SIGABRT (signal 6) and printed nothing, and these asserts turn that into an ordinary Rust panic naming the Jolt assert that would have fired. The `# Panics` doc section on `new` is the full contract: the `max_bodies` pair, `temp_allocator_size_mb` overflowing `u32` in bytes, and a failed temp-allocator or job-system allocation (out of memory).
+1. **Validate `max_bodies` and `num_threads` before any FFI work**: `0` and values above `JOLT_MAX_BODIES` (8,388,608 — the derivation is in [§1](#1-two-constants-you-must-understand-first)) panic with a message that explains why, because both would otherwise abort the process inside Jolt's `PhysicsSystem::Init` with no output at all, and `num_threads < -1` is rejected before reaching `JobSystemThreadPool`. That is probed history, not folklore: `max_bodies: 0` died with SIGABRT (signal 6) and printed nothing, and these asserts turn that into an ordinary Rust panic naming the Jolt contract. The `# Panics` doc section on `new` is the full contract: the `max_bodies` pair, `num_threads < -1`, `temp_allocator_size_mb` overflowing `u32` in bytes, and a failed temp-allocator or job-system allocation (out of memory).
 2. **Bootstrap Jolt once, globally**: `ensure_jolt_initialized()` (see [Shapes & Layers](bolt-core-Shapes-and-Layers)) is idempotent and safe under concurrency.
 3. **Create and init the `PhysicsSystem`** with the config caps and the three layer traits from [`layers.rs`](bolt-core-Shapes-and-Layers).
 4. **Allocate the temp allocator**, with an overflow guard:
@@ -446,13 +448,10 @@ pub fn is_active(&self, handle: BodyHandle) -> bool {
     if !self.is_valid(handle) {
         return false;
     }
-    // SAFETY: The body ID occupies a live slot (verified by `is_valid`)
-    // and is confirmed added before querying.
+    // SAFETY: `is_valid` guarantees the body ID occupies a live slot that
+    // was created and added via `CreateAndAddBody` and has not been destroyed.
     unsafe {
         let body_interface = self.body_interface();
-        if !joltc_sys::JPC_BodyInterface_IsAdded(body_interface, handle.0.raw()) {
-            return false;
-        }
         joltc_sys::JPC_BodyInterface_IsActive(body_interface, handle.0.raw())
     }
 }
@@ -463,12 +462,9 @@ pub fn set_linear_velocity(&mut self, handle: BodyHandle, linear_velocity: Vec3)
     if !self.is_valid(handle) || !linear_velocity.is_finite() {
         return;
     }
-    // SAFETY: We verify the body ID is valid and added before mutating its state.
+    // SAFETY: `is_valid` guarantees the body ID is allocated and added in this PhysicsWorld.
     unsafe {
         let body_interface = self.body_interface();
-        if !joltc_sys::JPC_BodyInterface_IsAdded(body_interface, handle.0.raw()) {
-            return;
-        }
         // … marshal Vec3 → JPC_Vec3, call JPC_BodyInterface_SetLinearVelocity …
     }
 }
@@ -477,8 +473,9 @@ pub fn set_linear_velocity(&mut self, handle: BodyHandle, linear_velocity: Vec3)
 The template, always in this order:
 
 1. **`is_valid(handle)` & input finiteness/normalization check**: reject unknown/destroyed/stale handles, and reject non-finite inputs (`!val.is_finite()`, plus `!rotation.is_normalized()` for rotations) before touching FFI to prevent NaN poisoning or debug-build asserts from aborting or destabilizing Jolt. Queries return `None`/`false`; setters are silent no-ops; `destroy_body` returns `false`.
-2. **`IsAdded` re-check**: a second, engine-side confirmation that the body is actually in the simulation. (Historically this guarded against a body removed through the old `physics_system()` escape hatch without going through the slot table. That hatch is gone from public code, but the check stays as defense in depth: it would catch any internal desync between the slot table and Jolt itself, and it lives on until the [issue #6](https://github.com/ItsPouria/bolt/issues/6) hot-path cleanup decides its fate.)
-3. **The `unsafe` FFI call**, with a SAFETY comment whose justification is always the same two facts: the handle was validated against the slot table, and the added-check passed. (Note: `user_data` bypasses FFI entirely, returning `self.user_data[index]` lock-free in $\mathcal{O}(1)$).
+2. **The `unsafe` FFI call**, with a SAFETY comment whose justification is always the same invariant: a slot that passes `is_valid` (full index + generation compare) holds a body that was created *and added* via `JPC_BodyInterface_CreateAndAddBody`, and `destroy_body` is the sole removal path — it resets the slot to `INVALID_BODY_ID` the moment it destroys. So "slot-table valid" implies "added," with no second check needed.
+
+That second step used to be two steps. Every method carried an `IsAdded` re-check between validation and FFI — a second engine-side confirmation left over from the era when the [`physics_system()` escape hatch](#8-raw-access-the-private-body_interface-helper-and-the-hatch-thats-gone) let safe code remove bodies behind the slot table's back. With the hatch gone from both crates, the pre-check was defense in depth with a per-call cost: an extra FFI round-trip on every body read and write on the hot path (bolt-bevy's `sync_transforms` calls several of these per active body per tick). It was removed across `is_active`, `get_transform`, the velocity getters and setters — the slot-table check is *sufficient*, by the two facts above, not merely tolerated — and the `destroy_body`/`Drop` `IsAdded` calls remain, where they guard a different thing: whether a `RemoveBody` is needed before the `DestroyBody`. (Note: `user_data` bypasses FFI entirely, returning `self.user_data[index]` lock-free in $\mathcal{O}(1)$).
 
 The full method set:
 
@@ -486,6 +483,7 @@ The full method set:
 |---|---|---|
 | `is_active` | `(&self, BodyHandle) -> bool` | `false` |
 | `get_transform` | `(&self, BodyHandle) -> Option<(Vec3, Quat)>` | `None` |
+| `get_linear_and_angular_velocity` | `(&self, BodyHandle) -> Option<(Vec3, Vec3)>` | `None` |
 | `get_linear_velocity` | `(&self, BodyHandle) -> Option<Vec3>` | `None` |
 | `get_angular_velocity` | `(&self, BodyHandle) -> Option<Vec3>` | `None` |
 | `user_data` | `(&self, BodyHandle) -> Option<u64>` | `None` ($\mathcal{O}(1)$ lock-free direct array read) |
@@ -494,6 +492,8 @@ The full method set:
 | `set_linear_velocity` | `(&mut self, BodyHandle, Vec3)` | no-op on stale handle or non-finite vector |
 | `set_angular_velocity` | `(&mut self, BodyHandle, Vec3)` | no-op on stale handle or non-finite vector |
 | `destroy_body` | `(&mut self, BodyHandle) -> bool` | `false` |
+
+The combined getter is the template with one twist — it marshals two `JPC_Vec3` out-pointers and fills both in a single `JPC_BodyInterface_GetLinearAndAngularVelocity` call, i.e. **one body-lock acquisition** instead of the two that back-to-back `get_linear_velocity` + `get_angular_velocity` would cost. Its callers are exactly the places that want both values anyway: bolt-bevy's `sync_transforms` velocity write-back and the velocity-continuous respawn in `spawn_physics_bodies` (both in [Systems](bolt-bevy-Systems)).
 
 `set_position_and_rotation` is a **teleport**: it moves the body instantly (no interpolation, no collision response for the transit) and forcefully wakes it, which is why bolt-bevy's [user-transform system](bolt-bevy-Systems) uses exactly this call when *you* move an entity.
 
@@ -526,7 +526,7 @@ Remove (detaches from the simulation) then destroy (frees the C++ body), then th
 
 ### `ray_cast` and `RayHit`: the query that starts without a handle
 
-Every method above answers a question about a body you already hold. `ray_cast` is the other kind of question — *"what's out there?"* — and it deliberately breaks the CRUD template: no handle input, no `IsAdded` re-check, and no `unsafe` block.
+Every method above answers a question about a body you already hold. `ray_cast` is the other kind of question — *"what's out there?"* — and it deliberately breaks the CRUD template: no handle input, and no `unsafe` block (with the `IsAdded` pre-checks gone from the template too, the query and the CRUD methods now share the same two-step shape: validate, then call).
 
 ```rust
 pub fn ray_cast(&self, origin: Vec3, direction: Vec3) -> Option<RayHit>
@@ -649,7 +649,7 @@ The practical consequence: `PhysicsWorld` works as a `Res<PhysicsWorld>` / `ResM
 
 The world's test suite lives in two places, and the split is deliberate ([full story](Testing-Strategy)):
 
-- **In-crate unit tests** (bottom of `world.rs`) are *white-box*: they construct `BodyHandle` values directly through the private field, forging raw IDs to prove that invalid, unallocated, and **stale-generation** handles are rejected. The staleness test literally adds `1 << 23` to a destroyed body's raw ID, bumping the generation while keeping the index. A newer set of tripwires pins Jolt's *real* behavior where forging can't reach it: one spawns → destroys → spawns again to prove a **recycled slot** rejects its original handle; one demands **64 unique handles** from 64 spawns; one drops a world holding a **static, a kinematic, and a dynamic** body cleanly; and one clamps a **zero or negative substep count** to a single collision step instead of tripping a Jolt assert. The user-data test round-trips the payload through the public [`user_data`](#11-the-crud-methods) getter — and asserts `None` once the body is destroyed. The four `ray_cast` tests pin the query contract white-box style: among two stacked boxes the **closest** hit wins; a miss and a ray-too-short both return `None` (the direction's magnitude is the ray's maximum distance — one case deliberately casts a normalized direction, the classic 1-meter-ray gotcha); and non-finite or zero-length inputs are rejected as `None` before Jolt is touched. Note what those tests *don't* do: they never call [`step`](#9-step-and-set_gravity). Jolt's broadphase contains a body the moment it is added, so spawn-then-query is legal in the same breath. The [#8](https://github.com/ItsPouria/bolt/issues/8) damping tests extend the same white-box style to spawn validation: a **13-row truth table** for the `is_finite_and_non_negative` predicate (finiteness and sign, never magnitude — `-0.0` counts as zero, huge-but-finite damping is a user choice, `+inf` is what only the finiteness half catches), `None` rejections for **negative**, **NaN**, and **+inf** damping on either field at the `spawn_body` level, and one physics canary: two identically-launched bodies differing only in linear damping (Jolt's 0.05 vs 5.0) must decelerate at measurably different rates (ratio asserted at 0.25 against a physics reality of ~8%) — if the creation-settings write-through ever regressed to inheriting the default, both bodies would decay identically and the ratio would collapse toward 1. Unlike the raycast quartet, the canary does [`step`](#9-step-and-set_gravity) the world — half a simulated second, long enough for the decay gap to open. The [#7](https://github.com/ItsPouria/bolt/issues/7) construction-validation tests give [`new`](#7-new-construction) the same treatment: `test_zero_max_bodies_panics_readably` and `test_max_bodies_above_jolts_limit_panics_readably` pin the readable panic messages via `should_panic(expected)` — the two inputs that previously aborted the process inside `PhysicsSystem::Init` with no output — while `test_one_max_bodies_is_the_legal_floor` proves the floor is usable, not merely accepted: a `max_bodies: 1` world spawns a body into its single slot and reads it back through the handle.
+- **In-crate unit tests** (bottom of `world.rs`) are *white-box*: they construct `BodyHandle` values directly through the private field, forging raw IDs to prove that invalid, unallocated, and **stale-generation** handles are rejected. The staleness test literally adds `1 << 23` to a destroyed body's raw ID, bumping the generation while keeping the index. A newer set of tripwires pins Jolt's *real* behavior where forging can't reach it: one spawns → destroys → spawns again to prove a **recycled slot** rejects its original handle; one demands **64 unique handles** from 64 spawns; one drops a world holding a **static, a kinematic, and a dynamic** body cleanly; and one clamps a **zero or negative substep count** to a single collision step instead of tripping a Jolt assert. The user-data test round-trips the payload through the public [`user_data`](#11-the-crud-methods) getter — and asserts `None` once the body is destroyed. The four `ray_cast` tests pin the query contract white-box style: among two stacked boxes the **closest** hit wins; a miss and a ray-too-short both return `None` (the direction's magnitude is the ray's maximum distance — one case deliberately casts a normalized direction, the classic 1-meter-ray gotcha); and non-finite or zero-length inputs are rejected as `None` before Jolt is touched. Note what those tests *don't* do: they never call [`step`](#9-step-and-set_gravity). Jolt's broadphase contains a body the moment it is added, so spawn-then-query is legal in the same breath. The [#8](https://github.com/ItsPouria/bolt/issues/8) damping tests extend the same white-box style to spawn validation: a **13-row truth table** for the `is_finite_and_non_negative` predicate (finiteness and sign, never magnitude — `-0.0` counts as zero, huge-but-finite damping is a user choice, `+inf` is what only the finiteness half catches), `None` rejections for **negative**, **NaN**, and **+inf** damping on either field at the `spawn_body` level, and one physics canary: two identically-launched bodies differing only in linear damping (Jolt's 0.05 vs 5.0) must decelerate at measurably different rates (ratio asserted at 0.25 against a physics reality of ~8%) — if the creation-settings write-through ever regressed to inheriting the default, both bodies would decay identically and the ratio would collapse toward 1. Unlike the raycast quartet, the canary does [`step`](#9-step-and-set_gravity) the world — half a simulated second, long enough for the decay gap to open. The [#7](https://github.com/ItsPouria/bolt/issues/7) construction-validation tests give [`new`](#7-new-construction) the same treatment: `test_zero_max_bodies_panics_readably`, `test_max_bodies_above_jolts_limit_panics_readably`, and `test_invalid_num_threads_panics_readably` pin the readable panic messages via `should_panic(expected)` — covering the inputs that previously aborted or misconfigured Jolt — while `test_one_max_bodies_is_the_legal_floor` proves the floor is usable, not merely accepted: a `max_bodies: 1` world spawns a body into its single slot and reads it back through the handle.
 - **`bolt-core/tests/handles.rs`** is a separate crate that can *only* use the public API. It proves the contract from the outside: handles stay valid while their body lives, go dead after destroy, double-destroy reports `false`, `user_data` round-trips through the public API, a world at capacity reports `None` for the spawn rather than panicking, and cross-world handles never corrupt memory.
 
 ---

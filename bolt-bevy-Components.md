@@ -4,7 +4,7 @@ This is the file you touch as a Bolt *user*: every Bevy component that makes an 
 
 First, two annotations you'll see on every component:
 
-**`#[derive(Component)]` + `#[reflect(Component)]`. The first makes the type usable in Bevy's ECS. The second registers it with Bevy's *reflection* system, the machinery that lets tools (scene serialization, the editor, remote debugging) inspect and reconstruct component data by name at runtime, without knowing the type at compile time. Without it, saving a scene containing your entity would silently drop its physics. Registration itself happens in the [plugin](bolt-bevy-Wrapper-and-Plugin) via `app.register_type::<…>()`.
+**`#[derive(Component)]` + `#[reflect(Component)]`.** The first makes the type usable in Bevy's ECS. The second registers it with Bevy's *reflection* system, the machinery that lets tools (scene serialization, the editor, remote debugging) inspect and reconstruct component data by name at runtime, without knowing the type at compile time. Without it, saving a scene containing your entity would silently drop its physics. Registration itself happens in the [plugin](bolt-bevy-Wrapper-and-Plugin) via `app.register_type::<…>()`.
 
 **`#[non_exhaustive]`** on `RigidBody` and `Collider` tells downstream crates the enum may grow variants in future releases, so their `match` arms must include a catch-all. It's a compatibility promise: adding `Collider::ConvexHull` later won't be a breaking change.
 
@@ -124,8 +124,12 @@ Note `to_spec` is `pub(crate)`: users never call it; the [spawn system](bolt-bev
 
 Two caveats worth knowing:
 
-- Scale is baked **once at spawn**. Changing an entity's scale after the body exists does not resize the collider (you'd need to despawn/respawn, which is a future feature, not a current one).
+- Scale is baked **once per spawn**. Changing an entity's `Transform` scale after the body exists does not, by itself, resize the collider — a `Transform` write routes to the [teleport check](bolt-bevy-Systems), not to a respawn. But respawning is no longer "despawn and pray": mutating `RigidBody` or `Collider` in place triggers a respawn (below), and the respawn re-computes the global scale, so a resize is one `Collider` mutation away.
 - The scale used is the entity's **global** scale, computed through the hierarchy via `TransformHelper` (see [Systems](bolt-bevy-Systems)), so a child entity inherits its parents' scaling correctly.
+
+### Mutating `RigidBody` / `Collider` respawns the body
+
+The [spawn system](bolt-bevy-Systems) matches `Or<(Changed<RigidBody>, Changed<Collider>)>`, so either component being written — including an in-place `*rb = RigidBody::Dynamic` through `Mut<RigidBody>`, not just a full `.insert()` replacement — tears down the old Jolt body and spawns a fresh one from the current components and pose. The swap is engineered to be non-destructive: the old body's Jolt-side velocities carry over unless the entity has explicit `LinearVelocity`/`AngularVelocity` components, the old body is destroyed only after the replacement exists, and a rejected mutation (say, a collider with a negative extent) keeps the last-known-good body simulating with a warning until the component is fixed. [`test_in_place_rigidbody_mutation_respawns_body`](Testing-Strategy) pins the in-place variant end to end.
 
 ---
 
@@ -244,7 +248,7 @@ pub struct ContinuousCollision;
 
 Another marker. Its presence at spawn time sets `BodySpawn.use_ccd = true`, which maps to Jolt's `JPC_MOTION_QUALITY_LINEAR_CAST` instead of discrete motion quality (the mapping happens in [`spawn_body`](bolt-core-World)). For what tunneling is and when you need CCD, see [Physics Concepts](Physics-Concepts). The one-line version: a bullet moving 1000 m/s steps 16 m per frame at 60 Hz and passes straight through a 0.1 m wall between frames; CCD sweeps the motion continuously instead.
 
-Note it's read **once, at spawn** (`Added<RigidBody>` query): adding the marker to an existing body doesn't retroactively enable CCD. It now shares that lifecycle with the [`LinearDamping`/`AngularDamping`](#5-lineardamping--angulardamping-spawn-time-motion-tuning) components — the "consumed at spawn" family also covers the collider's scale.
+Note it's consumed **at every (re)spawn, but only there** (`Or<(Changed<RigidBody>, Changed<Collider>)>` query): adding the marker to an existing body fires neither `Changed` filter, so nothing respawns and CCD stays off. It's read fresh whenever a (re)spawn does happen — so adding the marker *and then* nudging `RigidBody` or `Collider` (triggering a respawn) enables it after all. It shares that lifecycle with the [`LinearDamping`/`AngularDamping`](#5-lineardamping--angulardamping-spawn-time-motion-tuning) components — the "consumed at spawn" family also covers the collider's scale.
 
 ---
 
@@ -252,8 +256,8 @@ Note it's read **once, at spawn** (`Added<RigidBody>` query): adding the marker 
 
 | Component | You add it? | Purpose |
 |---|---|---|
-| `RigidBody` | ✅ required | Motion type: `Dynamic` / `Static` / `Kinematic`; auto-requires `Transform`, `LinearVelocity`, `AngularVelocity`, `LinearDamping`, `AngularDamping` |
-| `Collider` | ✅ required | Local-space shape; scale baked at spawn |
+| `RigidBody` | ✅ required | Motion type: `Dynamic` / `Static` / `Kinematic`; auto-requires `Transform`, `LinearVelocity`, `AngularVelocity`, `LinearDamping`, `AngularDamping`; mutating it (in place or `.insert`) respawns the Jolt body |
+| `Collider` | ✅ required | Local-space shape; scale baked at spawn; mutating it respawns the body (velocity-continuously) |
 | `LinearVelocity` | optional (auto-inserted) | m/s; write any time — synced to Jolt via change detection |
 | `AngularVelocity` | optional (auto-inserted) | rad/s; write any time — synced to Jolt via change detection |
 | `LinearDamping` | optional (auto-inserted) | 1/s; set **before spawn** — read once, later changes ignored until respawn |

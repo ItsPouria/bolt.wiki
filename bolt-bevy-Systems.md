@@ -2,7 +2,7 @@
 
 Every behavior Bolt exhibits each tick lives in this one file: five ordered stages, six systems, three lifecycle observers. This page walks the file in order, then assembles the whole tick into a diagram. The prerequisite for reading it is one Bevy concept:
 
-**Change detection.** Every component and resource in Bevy tracks when it was last mutated. A query filter like `Changed<T>` matches only entities whose `T` was written since that system last ran. For velocities (`LinearVelocity`/`AngularVelocity`), physics-driven writes are *hidden* from change detection via `bypass_change_detection()`, so anything that fires `Changed<LinearVelocity>` is, by construction, a user edit. For `Transform`, `sync_transforms` intentionally marks moving bodies as changed so Bevy's transform propagation and renderer see the motion, and `apply_user_transforms` then checks a divergence threshold against Jolt's authoritative pose to distinguish genuine user teleports from normal simulation output.
+**Change detection.** Every component and resource in Bevy tracks when it was last mutated. A query filter like `Changed<T>` matches only entities whose `T` was written since that system last ran. For velocities (`LinearVelocity`/`AngularVelocity`), physics-driven writes are *hidden* from change detection via `bypass_change_detection()`, so anything that fires `Changed<LinearVelocity>` is, by construction, a user edit. For `Transform`, `sync_transforms` intentionally marks moving bodies as changed so Bevy's transform propagation and renderer see the motion — so `apply_user_transforms` can't use the same trick. Instead it compares each change's tick against the [`LastPhysicsSyncTick`](#6-stage-5-sync_transforms-results-flow-back-up) resource: a `Changed<Transform>` written by `sync_transforms` itself carries that system's exact run tick and is skipped, leaving a tight divergence threshold as the residual float-noise filter for whatever survives.
 
 ---
 
@@ -56,20 +56,27 @@ pub fn spawn_physics_bodies(
             Entity,
             &RigidBody,
             &Collider,
+            Option<&JoltBody>,
             Option<&LinearVelocity>,
             Option<&AngularVelocity>,
             Option<&LinearDamping>,
             Option<&AngularDamping>,
             Option<&crate::components::ContinuousCollision>,
         ),
-        (Or<(Added<RigidBody>, Added<Collider>)>, Without<JoltBody>),
+        Or<(Changed<RigidBody>, Changed<Collider>)>,
     >,
     transform_helper: bevy::transform::helper::TransformHelper,
     mut physics_world: ResMut<PhysicsWorld>,
 ) {
 ```
 
-**The filter is the interesting part.** `Or<(Added<RigidBody>, Added<Collider>)>, Without<JoltBody>` means: entities that *just got* their physics components and don't have a body yet. `Added<T>` fires only on the first tick after insertion, so this system is free on every tick where nothing spawned. `Without<JoltBody>` prevents double-spawning (and, combined with the flush barrier below, makes the insert visible before the next run).
+**The filter is the interesting part.** `Or<(Changed<RigidBody>, Changed<Collider>)>` matches both newly spawned physics entities (`Added<T>` sets `Changed<T>` in Bevy) and existing entities whose `RigidBody` or `Collider` was replaced or mutated in place. That second case is a **respawn**: the old Jolt body is replaced with a new one carrying the updated motion type, collider geometry, and `StaticMarker` decision. Because Bolt itself never mutates `RigidBody` or `Collider` during normal simulation, this system is free on every tick where nothing spawned or changed. The `Option<&JoltBody>` in the fetch is the respawn tell: `Some` means this is a replacement, not a first spawn.
+
+**Respawn semantics.** Replacing a live body naively would be destructive — a rejected replacement would leave the entity with *nothing* simulating. The system therefore follows three rules, straight from the doc comment:
+
+- The previous body's Jolt-side velocities are captured **before any teardown** and used as the fallback when the entity carries no explicit `LinearVelocity`/`AngularVelocity` components, so a respawn is velocity-continuous.
+- The previous body is destroyed only **after** its replacement has spawned successfully.
+- If a respawn fails, the previous body and components are kept and only a warning is logged; fixing the component later re-fires `Changed<…>` and retries.
 
 **World-space coordinates through the hierarchy.** A child entity's `Transform` is local; physics needs world space. The system uses Bevy's `TransformHelper` to compute the full global transform on demand:
 
@@ -80,11 +87,18 @@ let global = transform_helper
 let (scale, rotation, position) = global.to_scale_rotation_translation();
 ```
 
-Note the **scale** in the destructure: this is the global scale (parents included) that [`Collider::to_spec`](bolt-bevy-Components) will bake into the shape. Then the optional components are deref'd into plain values — velocities defaulting to `Vec3::ZERO`, the damping components to `0.05` (their Jolt-faithful `Default`; `#[require]` normally guarantees presence, the fallback just mirrors it) — and the request is assembled:
+Note the **scale** in the destructure: this is the global scale (parents included) that [`Collider::to_spec`](bolt-bevy-Components) will bake into the shape. Then the optional components are deref'd into plain values — the velocity fallbacks coming from the captured Jolt state, the damping components defaulting to `0.05` (their Jolt-faithful `Default`; `#[require]` normally guarantees presence, the fallback just mirrors it) — and the request is assembled:
 
 ```rust
-let lin_vel = linear_velocity.map(|v| **v).unwrap_or(Vec3::ZERO);
-let ang_vel = angular_velocity.map(|v| **v).unwrap_or(Vec3::ZERO);
+// Capture the Jolt-side velocity before any teardown so a respawn
+// stays velocity-continuous even when the entity carries no
+// `LinearVelocity`/`AngularVelocity` components.
+let (fallback_lin_vel, fallback_ang_vel) = existing_body
+    .and_then(|old| physics_world.get_linear_and_angular_velocity(old.0))
+    .unwrap_or((Vec3::ZERO, Vec3::ZERO));
+
+let lin_vel = linear_velocity.map(|v| **v).unwrap_or(fallback_lin_vel);
+let ang_vel = angular_velocity.map(|v| **v).unwrap_or(fallback_ang_vel);
 let lin_damp = linear_damping.map(|d| **d).unwrap_or(0.05);
 let ang_damp = angular_damping.map(|d| **d).unwrap_or(0.05);
 
@@ -105,27 +119,53 @@ let body_id = physics_world.spawn_body(BodySpawnRequest {
 
 This call used to feed the wrapper's old positional signature; since [#8](https://github.com/ItsPouria/bolt/issues/8) it builds a [`BodySpawnRequest`](bolt-bevy-Wrapper-and-Plugin) — named fields, borrowed `&Collider`/`&RigidBody`, nothing cloned. Note what the damping slots *don't* do: there's no per-tick write-back for them. Damping is [read once, at spawn](bolt-bevy-Components); changing the component on an existing body does nothing until it respawns.
 
-**Success and failure paths:**
+**Success, respawn, and failure paths** — now a three-arm `match`, because `Some`/`None` alone no longer captures the outcomes:
 
 ```rust
-if let Some(id) = body_id {
-    let mut entity_cmds = commands.entity(entity);
-    entity_cmds.insert(JoltBody(id));
-    if *rigidbody == RigidBody::Static {
-        entity_cmds.insert(StaticMarker);
-    } else {
-        entity_cmds.remove::<StaticMarker>();
+match body_id {
+    Some(id) => {
+        // Destroy the previous body only after its replacement exists:
+        // a failed respawn must never tear down a working body.
+        if let Some(old_body) = existing_body {
+            physics_world.destroy_body(old_body.0);
+        }
+        let mut entity_cmds = commands.entity(entity);
+        entity_cmds.insert(JoltBody(id));
+        if *rigidbody == RigidBody::Static {
+            entity_cmds.insert(StaticMarker);
+        } else {
+            entity_cmds.remove::<StaticMarker>();
+        }
     }
-} else {
-    error!("Failed to spawn physics body for entity {:?}", entity);
-    commands
-        .entity(entity)
-        .remove::<RigidBody>()
-        .remove::<Collider>();
+    None if existing_body.is_some() => {
+        // A mutation was rejected (e.g. an invalid collider). Keep the
+        // last-known-good body and components so the entity keeps
+        // simulating; fixing the component later triggers another
+        // `Changed<...>`-driven respawn attempt.
+        warn!(
+            "Failed to respawn physics body for entity {:?}; keeping the previous body",
+            entity
+        );
+    }
+    None => {
+        warn!(
+            "Failed to spawn physics body for entity {:?}; removing RigidBody and Collider",
+            entity
+        );
+        commands
+            .entity(entity)
+            .remove::<(RigidBody, Collider, JoltBody, StaticMarker)>();
+    }
 }
 ```
 
-On success: `JoltBody` inserted (the entity↔body link), plus [`StaticMarker`](bolt-bevy-Components) for statics (or stripped unconditionally for dynamic/kinematic bodies so entities transitioning away from `Static` never retain a stale marker). On failure (invalid damping, invalid collider dims, non-finite/unnormalized pose or velocity, world at capacity), log, then *strip the physics components*. A `RigidBody`/`Collider` pair that silently has no body behind it would be confusing at best, and removing them also resets the lifecycle: if user code re-adds the components later, `Added` fires again and the spawn is deliberately retried. There's a unit test (`test_spawn_physics_bodies_failure`) pinning that a negative-extents entity ends up with no `JoltBody`.
+The `Some` arm is success: the new `JoltBody` is inserted (the entity↔body link), plus [`StaticMarker`](bolt-bevy-Components) for statics (or stripped unconditionally for dynamic/kinematic bodies so entities transitioning away from `Static` never retain a stale marker) — and only *then* is the old body destroyed, so on the Jolt side the entity is never without a live body: the replacement exists before the predecessor dies. (The ECS component swap itself lands at the [`ApplyDeferred`](Glossary) barrier below, so within the tick the entity's old `JoltBody` briefly points at the destroyed handle — harmless, since every world API rejects stale handles and the flush is the next thing that runs.)
+
+The first `None` arm is a **failed respawn** (invalid damping, invalid collider dims, non-finite/unnormalized pose or velocity, world at capacity — whatever made the wrapper's `spawn_body` return `None` for an entity that already had a body). Nothing is torn down: the last-known-good `JoltBody` keeps simulating, a `warn!` records the rejection, and because the offending `RigidBody`/`Collider` component is still there unmodified, fixing it later fires `Changed` again and the respawn is retried. [`test_failed_respawn_keeps_previous_body_simulating`](Testing-Strategy) pins exactly this: mutate a `Collider` to negative extents, assert the original handle survives and keeps falling, then fix the collider and assert a fresh handle appears.
+
+The bare `None` arm is a **failed fresh spawn**. Keeping a `RigidBody`/`Collider` pair with no body behind it would be confusing at best, so the physics components (`RigidBody`, `Collider`, `JoltBody`, `StaticMarker`) are stripped, with a `warn!` logging the failure. Removing them also resets the lifecycle: if user code re-adds the components later, `Changed` fires again and the spawn is deliberately retried. There's a unit test (`test_spawn_physics_bodies_failure`) pinning that a negative-extents entity ends up with no `JoltBody`.
+
+The velocity-continuous respawn has its own end-to-end test: [`test_collider_mutation_preserves_jolt_velocity_without_velocity_components`](Testing-Strategy) drops a body with *no* `LinearVelocity` component (Jolt is the only place its velocity lives), mutates the `Collider` mid-fall, and asserts the body keeps falling — a respawn that lost the Jolt-side velocity would freeze it in mid-air.
 
 **The flush barrier.** The `JoltBody` insertions are queued `Commands`; they don't exist yet. The [plugin](bolt-bevy-Wrapper-and-Plugin) schedules Bevy's built-in `ApplyDeferred` system immediately after `PhysicsSet::Spawn`:
 
@@ -136,7 +176,7 @@ ApplyDeferred
     .before(crate::systems::PhysicsSet::ApplyVelocities),
 ```
 
-Without that barrier, stage 2 (`apply_velocities`, which queries `&JoltBody`) wouldn't see the new components until Bevy's next automatic sync point; a brand-new kinematic platform's initial velocity would silently vanish for a tick. What breaks without it: first-tick velocity, and the `Without<JoltBody>` dedupe guarantee (query filters are only re-evaluated across sync points).
+Without that barrier, stage 2 (`apply_velocities`, which queries `&JoltBody`) wouldn't see the new components until Bevy's next automatic sync point; a brand-new kinematic platform's initial velocity would silently vanish for a tick.
 
 ---
 
@@ -175,28 +215,49 @@ Also in `ApplyVelocities`, explicitly `.after(apply_velocities)`:
 ```rust
 pub fn apply_user_transforms(
     mut physics_world: ResMut<PhysicsWorld>,
-    query: Query<(Entity, &JoltBody, &Transform, Option<&GlobalTransform>), Changed<Transform>>,
+    query: Query<(Entity, &JoltBody, Ref<Transform>, Option<&ChildOf>), Changed<Transform>>,
     transform_helper: bevy::transform::helper::TransformHelper,
+    last_sync_tick: Option<Res<LastPhysicsSyncTick>>,
 ) {
 ```
 
-Runs over entities whose local `Transform` changed. Unlike velocity components, `sync_transforms` (stage 5) *intentionally mutates* `Transform` without bypassing change detection—because Bevy's transform propagation and renderer require `Changed<Transform>` to know that dynamic meshes moved. Consequently, every moving physical entity will fire `Changed<Transform>` on the following frame.
+Runs over entities whose local `Transform` changed. Two signature details matter. The fetch takes `Ref<Transform>` instead of `&Transform` because the system needs `transform.last_changed()` — the exact tick this particular change happened on. And it takes `Option<&ChildOf>` rather than an `Option<&GlobalTransform>`: for root entities (`child_of.is_none()`), `(transform.translation, transform.rotation)` is read directly without invoking `TransformHelper`; only child entities (`child_of.is_some()`) compute their global transform through the hierarchy, falling back to the local values if the helper can't resolve the chain. Unlike velocity components, `sync_transforms` (stage 5) *intentionally mutates* `Transform` without bypassing change detection—because Bevy's transform propagation and renderer require `Changed<Transform>` to know that dynamic meshes moved. Consequently, every moving physical entity will fire `Changed<Transform>` on the following frame.
 
-To distinguish legitimate user teleports from normal physics motion, this system **verifies divergence against Jolt's authoritative state**:
+### `LastPhysicsSyncTick`: skipping engine writes by tick
+
+To distinguish legitimate user teleports from normal physics motion, the system first checks *who* made the change:
 
 ```rust
-if let Some((world_pos, world_rot)) = physics_world.get_transform(body.0) {
-    // If the ECS transform diverges from Jolt's authoritative state by a margin,
-    // the user must have modified it manually.
-    if world_pos.distance_squared(pos) > 1e-4 || (1.0 - world_rot.dot(rot).abs()) > 1e-4 {
-        physics_world.set_position_and_rotation(body.0, pos, rot);
+let sync_tick = last_sync_tick.and_then(|t| t.0);
+for (entity, body, transform, child_of) in query.iter() {
+    // Ignore Transform changes that were written by `sync_transforms`
+    if sync_tick == Some(transform.last_changed()) {
+        continue;
     }
+```
+
+`LastPhysicsSyncTick` is a small resource declared in this file, immediately above `sync_transforms`:
+
+```rust
+#[derive(Resource, Default, Debug, Clone, Copy)]
+pub struct LastPhysicsSyncTick(pub(crate) Option<bevy::ecs::change_detection::Tick>);
+```
+
+`sync_transforms` stamps its run's tick into the resource as its very first action, via Bevy's `SystemChangeTick` system parameter (`sync_tick.0 = Some(system_change_tick.this_run())`). `apply_user_transforms` then skips any `Changed<Transform>` whose `last_changed()` equals that tick — i.e. exactly the writes `sync_transforms` itself made. The exact-tick comparison is sound because Bevy allocates a distinct change tick to every system run: a write made by any other system, or by user code, necessarily lands on a different tick than the one recorded. The field is `pub(crate)` so callers can't fabricate or mutate the tick; the type is public only because the systems taking it as a parameter are public.
+
+### The divergence threshold, now noise-tight
+
+This tick check replaced an earlier design where a divergence threshold alone had to classify every `Changed<Transform>` — coarse enough to absorb float noise on engine writes, which meant genuine small user edits below the threshold were silently ignored. With the tick doing the discrimination, the threshold is free to tighten:
+
+```rust
+if let Some((world_pos, world_rot)) = physics_world.get_transform(body.0)
+    && (world_pos.distance_squared(pos) > 1e-6 || (1.0 - world_rot.dot(rot).abs()) > 1e-5)
+{
+    physics_world.set_position_and_rotation(body.0, pos, rot);
 }
 ```
 
-Only if ECS and Jolt genuinely disagree beyond the divergence threshold does it call `set_position_and_rotation`, core's teleport, which also wakes the sleeping body. For child entities with local transform modifications, their world transform is resolved via `TransformHelper` before checking divergence against Jolt. (Note: in Bevy ECS, moving a *parent* modifies `parent.Transform` without triggering `Changed<Transform>` on children; hierarchy teleports are initiated by transforming the physical entity itself).
-
-Note the threshold: `1e-4` squared-distance on position and `1e-4` on the rotation dot product. This is a deliberate *coarser* epsilon than `sync_transforms` uses (next section); this system's job is catching real user edits, not fighting float noise.
+Only if ECS and Jolt genuinely disagree does it call `set_position_and_rotation`, core's teleport, which also wakes the sleeping body. The threshold — `1e-6` squared-distance on position, `1e-5` on the rotation dot product — now matches `sync_transforms`' write-back deadband exactly; its job is absorbing float noise, not classifying writes. The tightening is observable: the old `1e-4` squared-distance floor ignored any nudge smaller than a centimeter, and the unit test `test_apply_user_transforms_small_nudge_after_sync` (in this file's test module) now nudges an entity by **5 mm** after a `sync_transforms` run and asserts the teleport lands in Jolt. For child entities with local transform modifications, their world transform is resolved via `TransformHelper` before checking divergence against Jolt. (Note: in Bevy ECS, moving a *parent* modifies `parent.Transform` without triggering `Changed<Transform>` on children; hierarchy teleports are initiated by transforming the physical entity itself).
 
 ---
 
@@ -248,7 +309,39 @@ mut query: Query<
 >,
 ```
 
-`Without<StaticMarker>`: statics are excluded *architecturally* (see the [marker's rationale](bolt-bevy-Components)). Everything else gets its transform (and velocities) rewritten from the simulation every tick.
+`Without<StaticMarker>`: statics are excluded *architecturally* (see the [marker's rationale](bolt-bevy-Components)). Everything else gets its transform (and velocities) rewritten from the simulation every tick — subject to one gate, below.
+
+Beyond the query, the system takes two parameters that close the loop with [`apply_user_transforms`](#3-stage-2-apply_velocities-user-edits-flow-down): `last_sync_tick: Option<ResMut<LastPhysicsSyncTick>>` and Bevy's `SystemChangeTick`. Its first action each run is to stamp its own change tick into the resource:
+
+```rust
+if let Some(mut sync_tick) = last_sync_tick {
+    sync_tick.0 = Some(system_change_tick.this_run());
+}
+```
+
+That's the write side of the tick-skip: every `Changed<Transform>` this system produces carries exactly this tick, which is how `apply_user_transforms` recognizes engine writes without a heuristic (the read side is [documented above](#lastphysicssynctick-skipping-engine-writes-by-tick)).
+
+### The `is_active` gate: asleep means untouched
+
+The first thing the per-body loop does is ask Jolt whether the body is actually simulating:
+
+```rust
+if !physics_world.is_active(body.0) {
+    if let Some(mut velocity) = lin_vel {
+        if velocity.0 != Vec3::ZERO {
+            velocity.bypass_change_detection().0 = Vec3::ZERO;
+        }
+    }
+    if let Some(mut velocity) = ang_vel {
+        if velocity.0 != Vec3::ZERO {
+            velocity.bypass_change_detection().0 = Vec3::ZERO;
+        }
+    }
+    continue;
+}
+```
+
+Inactive bodies — asleep ones (statics never even arrive, thanks to `Without<StaticMarker>`; a stale handle also reports inactive) — skip the transform write-back entirely: nothing is producing motion, so there is nothing to sync, and writing would only dirty the component. Their velocity components are zeroed so gameplay code reading `LinearVelocity` doesn't see a stale launch velocity from before the body fell asleep — zeroed through `bypass_change_detection()`, so the zeroing doesn't masquerade as a user edit and echo back into Jolt via `apply_velocities`. What [sleeping means physically](Physics-Concepts): the simulation has parked the body; its ground truth is "not moving." Both zeroing writes are guarded by `!= Vec3::ZERO` so an already-zero component isn't even nominally written.
 
 ### The write-back with a deadband
 
@@ -268,7 +361,7 @@ if transform.translation.distance_squared(world_pos) > POS_EPSILON_SQ
 }
 ```
 
-The deadband skips writes for bodies that moved a fraction of a millimeter: sleeping/stacked bodies would otherwise generate dirty writes every tick, which matters both for performance and because a `Changed<Transform>` would trip [`apply_user_transforms`](#3-stage-2-apply_velocities-user-edits-flow-down) into pointless divergence checks.
+The deadband skips writes for bodies that moved a fraction of a millimeter: sleeping/stacked bodies would otherwise generate dirty writes every tick, which matters both for performance and because a `Changed<Transform>` would hand [`apply_user_transforms`](#3-stage-2-apply_velocities-user-edits-flow-down) an entity to run its tick comparison against — wasted work for an engine write that would be skipped anyway. (The `is_active` gate above handles the *sleeping* half of that; the deadband handles bodies that are awake but sub-epsilon still.)
 
 ### Children: the inverse-affine trick
 
@@ -289,20 +382,29 @@ The scale component is discarded (`_`): physics shapes had scale [baked in at sp
 ### Velocity write-back: `bypass_change_detection`
 
 ```rust
-if let Some(mut velocity) = lin_vel {
-    if let Some(jolt_vel) = physics_world.get_linear_velocity(body.0) {
-        if velocity.0 != jolt_vel {
-            velocity.bypass_change_detection().0 = jolt_vel;
+if lin_vel.is_some() || ang_vel.is_some() {
+    if let Some((jolt_lin_vel, jolt_ang_vel)) =
+        physics_world.get_linear_and_angular_velocity(body.0)
+    {
+        if let Some(mut velocity) = lin_vel {
+            if velocity.0 != jolt_lin_vel {
+                velocity.bypass_change_detection().0 = jolt_lin_vel;
+            }
+        }
+        if let Some(mut velocity) = ang_vel {
+            if velocity.0 != jolt_ang_vel {
+                velocity.bypass_change_detection().0 = jolt_ang_vel;
+            }
         }
     }
 }
 ```
 
-After the simulation, the ECS velocity components are overwritten with what the engine actually produced, so your gameplay code reading `LinearVelocity` sees ground truth (a box that hit the floor reports zero, not the launch velocity). The crucial detail is `bypass_change_detection()`:
+After the simulation, the ECS velocity components are overwritten with what the engine actually produced, so your gameplay code reading `LinearVelocity` sees ground truth (a box that hit the floor reports zero, not the launch velocity). Both components are filled from one combined getter — core's [`get_linear_and_angular_velocity`](bolt-core-World), which reads both values under a single body-lock acquisition instead of two — guarded by the `lin_vel.is_some() || ang_vel.is_some()` check so bodies with neither component skip the FFI call entirely. The crucial detail is `bypass_change_detection()`:
 
 > `bypass_change_detection()` mutates the component *without* updating its change tick. From Bevy's perspective, nobody touched it.
 
-Why that's load-bearing: if this write fired `Changed<LinearVelocity>`, stage 2 on the *next* tick would read the physics-produced velocity as a "user edit" and echo it straight back into Jolt. The echo is harmless on tick one, but it would permanently mark every moving body as changed, defeating the entire `Changed<>` optimization, and it would make user edits and engine writes indistinguishable. The `if velocity.0 != jolt_vel` guard above it avoids even the no-op write when the values already agree.
+Why that's load-bearing: if this write fired `Changed<LinearVelocity>`, stage 2 on the *next* tick would read the physics-produced velocity as a "user edit" and echo it straight back into Jolt. The echo is harmless on tick one, but it would permanently mark every moving body as changed, defeating the entire `Changed<>` optimization, and it would make user edits and engine writes indistinguishable. The `if velocity.0 != jolt_lin_vel` guards above avoid even the no-op write when the values already agree.
 
 This is the asymmetry that makes the whole pipeline coherent: **user writes are loud, engine writes are silent.**
 

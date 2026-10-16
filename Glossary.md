@@ -8,7 +8,7 @@ A body currently being simulated (awake). See [Sleeping body](#sleeping-body). B
 
 ### [`ApplyDeferred`](bolt-bevy-Systems)
 
-Bevy's built-in system that forces all queued `Commands` (component inserts, spawns…) to be applied at that exact point in a schedule. *Why it's here:* Bolt places it right after the Spawn stage so `JoltBody` is visible to the same tick's later systems. *What breaks without it:* a newly spawned entity's initial velocity would be silently skipped for one tick, and the `Without<JoltBody>` dedupe filter would misbehave.
+Bevy's built-in system that forces all queued `Commands` (component inserts, spawns…) to be applied at that exact point in a schedule. *Why it's here:* Bolt places it right after the Spawn stage so `JoltBody` is visible to the same tick's later systems. *What breaks without it:* a newly spawned or respawned entity's initial velocity would be silently skipped for one tick.
 
 ### Archetype
 
@@ -48,7 +48,7 @@ One slice of a physics step: each `collision_steps` division runs the full broad
 
 ### Convex radius
 
-A small rounding Jolt applies to box/cylinder edges (Bolt hardcodes 0.05 m) that improves collision-detection stability. Sharp edges are a classic source of solver jitter. See [Shapes & Layers](bolt-core-Shapes-and-Layers).
+A small rounding Jolt applies to box/cylinder edges that improves collision-detection stability. Bolt's default is 0.05 m, clamped down to a thin shape's smallest dimension so sub-5 cm geometry still builds. Sharp edges are a classic source of solver jitter. See [Shapes & Layers](bolt-core-Shapes-and-Layers).
 
 ### Coordinate space (local vs. world)
 
@@ -88,7 +88,7 @@ Running physics at a constant `delta_time` (Bevy's `FixedUpdate` schedule, 64 Hz
 
 ### FromWorld
 
-Bevy's constructor trait for resources that need other resources to build. Bolt's `PhysicsWorld` uses it to look up `PhysicsConfig` at `init_resource` time ([walkthrough](bolt-bevy-Wrapper-and-Plugin)).
+Bevy's constructor trait for resources that need other resources to build. Bolt's `PhysicsWorld` uses it to pick up a `PhysicsConfig` and any `Gravity` resource already in the world at `init_resource` time — which is why the plugin initializes `Gravity` before `PhysicsWorld` ([walkthrough](bolt-bevy-Wrapper-and-Plugin)).
 
 ### Generation counter
 
@@ -117,6 +117,10 @@ Three layers of the same stack: **Jolt** is the C++ physics engine; **joltc-sys*
 ### Kinematic body
 
 A body immune to forces and gravity, moved only by code (via velocity or teleport), that still pushes dynamic bodies around. See [Physics Concepts](Physics-Concepts) and [`RigidBody::Kinematic`](bolt-bevy-Components).
+
+### `LastPhysicsSyncTick`
+
+The resource where [`sync_transforms`](bolt-bevy-Systems) records its run's change tick; [`apply_user_transforms`](bolt-bevy-Systems) skips any `Changed<Transform>` whose tick matches, so physics-produced transform writes are never mistaken for user teleports. Public type, `pub(crate)` field — outsiders can't fabricate the tick. See [Systems](bolt-bevy-Systems).
 
 ### Layer (object vs. broadphase)
 

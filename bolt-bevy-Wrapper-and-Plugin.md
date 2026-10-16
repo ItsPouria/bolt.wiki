@@ -45,7 +45,7 @@ Putting it in `WorldConfig` would bake a per-tick policy into a startup-time str
 
 ### `spawn_body`: the one method that translates
 
-Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `get_transform`, `get/set_linear_velocity`, `get/set_angular_velocity`, `user_data`, `ray_cast`, `destroy_body`; each just calls `self.0.same_method(...)`). Only `spawn_body` does real work, because it's the only place Bevy data exists:
+Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `get_transform`, `get_linear_and_angular_velocity`, `get/set_linear_velocity`, `get/set_angular_velocity`, `user_data`, `ray_cast`, `destroy_body`; each just calls `self.0.same_method(...)`). Only `spawn_body` does real work, because it's the only place Bevy data exists:
 
 ```rust
 pub fn spawn_body(&mut self, request: BodySpawnRequest<'_>) -> Option<BodyHandle>
@@ -83,12 +83,16 @@ impl FromWorld for PhysicsWorld {
             .get_resource::<PhysicsConfig>()
             .cloned()
             .unwrap_or_default();
-        Self::new(config)
+        let mut physics_world = Self::new(config);
+        if let Some(gravity) = world.get_resource::<crate::gravity::Gravity>() {
+            physics_world.set_gravity(gravity.0);
+        }
+        physics_world
     }
 }
 ```
 
-`FromWorld` is Bevy's trait for "construct me out of the ECS world"; it's what makes `app.init_resource::<PhysicsWorld>()` work when the resource needs other resources to build. The logic: if a `PhysicsConfig` is already inserted (e.g. you added it before the plugin, or `BoltPlugin` inserted its own), use it; otherwise default. This ordering dance is why the plugin inserts config *before* `init_resource::<PhysicsWorld>` (see below).
+`FromWorld` is Bevy's trait for "construct me out of the ECS world"; it's what makes `app.init_resource::<PhysicsWorld>()` work when the resource needs other resources to build. The logic: if a `PhysicsConfig` is already inserted (e.g. you added it before the plugin, or `BoltPlugin` inserted its own), use it; otherwise default. If a `Gravity` resource also exists at construction time, its vector is applied to the fresh world immediately — that includes one *you* inserted before adding the plugin, because the plugin initializes `Gravity` before `PhysicsWorld` for exactly this reason. This ordering dance is why the plugin inserts config and gravity *before* `init_resource::<PhysicsWorld>` (see below). The pickup is construction-time only: gravity changes made afterwards flow through [`apply_gravity`](#part-3-the-global-pull-gravityrs) every fixed tick, not through re-running `FromWorld`.
 
 One deliberate omission: the wrapper has **no** `physics_system()` escape hatch. An earlier version exposed a passthrough returning a `&rolt::PhysicsSystem`; it was removed as a soundness fix ([issue #3](https://github.com/ItsPouria/bolt/issues/3) — [Architecture](Architecture) has the full story): through it, safe code could bypass core's [handle validation](bolt-core-World) and reach Jolt directly. bolt-bevy now has no `rolt` or `joltc-sys` dependency at all, so a `rolt` type in this crate's API cannot even compile — every Jolt interaction goes through core's validated API. (Core's own getter of the same name has since been removed too: **no public escape hatch remains in either crate**, and new raw capabilities arrive as validated [core methods](bolt-core-World) instead, `user_data` the first and `ray_cast` the second.)
 
@@ -137,16 +141,20 @@ if !app.world().contains_resource::<PhysicsConfig>() {
 
 The `if` matters: if *you* inserted a `PhysicsConfig` before adding the plugin (a supported pattern), yours wins. This respects the [FromWorld](#part-1-the-physicsworld-resource-worldrs) lookup order above.
 
-**2. Create the resources.**
+**2. Create the resources — in an order that matters.**
 
 ```rust
-app.init_resource::<PhysicsWorld>();
+// Initialize `Gravity` first so `PhysicsWorld`'s `FromWorld` impl
+// sees a gravity resource at construction time (the plugin default,
+// or a user-inserted one); later changes flow through `apply_gravity`.
 app.init_resource::<Gravity>();
+app.init_resource::<PhysicsWorld>();
+app.init_resource::<crate::systems::LastPhysicsSyncTick>();
 ```
 
-`init_resource` constructs via `FromWorld`, which is why config insertion had to happen first.
+`init_resource` constructs via `FromWorld`, which is why `Gravity` is initialized *before* `PhysicsWorld`: `PhysicsWorld`'s [`FromWorld`](#fromworld-construction-with-a-config) impl applies the gravity resource it finds at construction, and that lookup only succeeds if `Gravity` already exists — whether it's the plugin's default (−9.81 on Y) or one you inserted before adding the plugin (a supported pattern; yours wins, same as with `PhysicsConfig`). The third line initializes `LastPhysicsSyncTick`, the bookkeeping resource `sync_transforms` stamps and `apply_user_transforms` reads to tell engine transform writes from user teleports ([how it works](bolt-bevy-Systems)).
 
-**3. Register reflected types**: `RigidBody`, `Collider`, `LinearVelocity`, `AngularVelocity`, `LinearDamping`, `AngularDamping`, `StaticMarker`, `PhysicsConfig`, `Gravity`. This is the runtime half of the `#[reflect(Component)]` / `#[reflect(Resource)]` attributes on those types ([why reflection matters](bolt-bevy-Components)). Notably absent: `JoltBody` and `ContinuousCollision`; the former wraps a core handle (no reflection impl), and the latter is opt-in-only and doesn't need scene serialization support yet. (The damping components *are* registered: scene serialization should round-trip them, and unlike `ContinuousCollision` they carry data worth inspecting.)
+**3. Register reflected types**: `RigidBody`, `Collider`, `LinearVelocity`, `AngularVelocity`, `LinearDamping`, `AngularDamping`, `StaticMarker`, `ContinuousCollision`, `PhysicsConfig`, `Gravity`. This is the runtime half of the `#[reflect(Component)]` / `#[reflect(Resource)]` attributes on those types ([why reflection matters](bolt-bevy-Components)). The only component omitted is `JoltBody`, which wraps an opaque runtime handle (`BodyHandle`) created at spawn rather than serialized scene data.
 
 **4. Chain the pipeline.**
 
