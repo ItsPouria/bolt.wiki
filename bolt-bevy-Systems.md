@@ -2,7 +2,7 @@
 
 Every behavior Bolt exhibits each tick lives in this one file: five ordered stages, six systems, three lifecycle observers. This page walks the file in order, then assembles the whole tick into a diagram. The prerequisite for reading it is one Bevy concept:
 
-**Change detection.** Every component and resource in Bevy tracks when it was last mutated. A query filter like `Changed<Transform>` matches only entities whose `Transform` was written since that system last ran. This is how Bolt tells "the user moved this" apart from "physics moved this": physics-driven writes are *hidden* from change detection (you'll see `bypass_change_detection()` below), so anything that *does* fire a `Changed` filter is, by construction, a user edit. What breaks without it: Bolt would either teleport bodies back every tick (fighting physics) or re-upload every body every tick (wasting the entire frame budget).
+**Change detection.** Every component and resource in Bevy tracks when it was last mutated. A query filter like `Changed<T>` matches only entities whose `T` was written since that system last ran. For velocities (`LinearVelocity`/`AngularVelocity`), physics-driven writes are *hidden* from change detection via `bypass_change_detection()`, so anything that fires `Changed<LinearVelocity>` is, by construction, a user edit. For `Transform`, `sync_transforms` intentionally marks moving bodies as changed so Bevy's transform propagation and renderer see the motion, and `apply_user_transforms` then checks a divergence threshold against Jolt's authoritative pose to distinguish genuine user teleports from normal simulation output.
 
 ---
 
@@ -112,7 +112,9 @@ if let Some(id) = body_id {
     let mut entity_cmds = commands.entity(entity);
     entity_cmds.insert(JoltBody(id));
     if *rigidbody == RigidBody::Static {
-        entity_cmds.insert(crate::components::StaticMarker);
+        entity_cmds.insert(StaticMarker);
+    } else {
+        entity_cmds.remove::<StaticMarker>();
     }
 } else {
     error!("Failed to spawn physics body for entity {:?}", entity);
@@ -123,7 +125,7 @@ if let Some(id) = body_id {
 }
 ```
 
-On success: `JoltBody` inserted (the entity↔body link), plus [`StaticMarker`](bolt-bevy-Components) for statics. On failure (invalid damping, invalid collider dims, world at capacity), log, then *strip the physics components*. A `RigidBody`/`Collider` pair that silently has no body behind it would be confusing at best, and removing them also resets the lifecycle: if user code re-adds the components later, `Added` fires again and the spawn is deliberately retried. There's a unit test (`test_spawn_physics_bodies_failure`) pinning that a negative-extents entity ends up with no `JoltBody`.
+On success: `JoltBody` inserted (the entity↔body link), plus [`StaticMarker`](bolt-bevy-Components) for statics (or stripped unconditionally for dynamic/kinematic bodies so entities transitioning away from `Static` never retain a stale marker). On failure (invalid damping, invalid collider dims, non-finite/unnormalized pose or velocity, world at capacity), log, then *strip the physics components*. A `RigidBody`/`Collider` pair that silently has no body behind it would be confusing at best, and removing them also resets the lifecycle: if user code re-adds the components later, `Added` fires again and the spawn is deliberately retried. There's a unit test (`test_spawn_physics_bodies_failure`) pinning that a negative-extents entity ends up with no `JoltBody`.
 
 **The flush barrier.** The `JoltBody` insertions are queued `Commands`; they don't exist yet. The [plugin](bolt-bevy-Wrapper-and-Plugin) schedules Bevy's built-in `ApplyDeferred` system immediately after `PhysicsSet::Spawn`:
 
@@ -145,7 +147,10 @@ pub fn apply_velocities(
     mut physics_world: ResMut<PhysicsWorld>,
     query: Query<
         (&JoltBody, Option<&LinearVelocity>, Option<&AngularVelocity>),
-        Or<(Changed<LinearVelocity>, Changed<AngularVelocity>)>,
+        (
+            Or<(Changed<LinearVelocity>, Changed<AngularVelocity>)>,
+            Without<StaticMarker>,
+        ),
     >,
 ) {
     for (body, lin_vel, ang_vel) in query.iter() {
@@ -159,7 +164,7 @@ pub fn apply_velocities(
 }
 ```
 
-The canonical change-detection system: it only iterates entities whose velocity components were *modified by user code this tick*. Remember why that works: stage 5 (`sync_transforms`) writes physics-produced velocities back with `bypass_change_detection()`, so those writes never fire `Changed` here. Anything this system sees is a genuine user edit: a kinematic platform's script, an impulse, a gameplay teleport-with-velocity.
+The canonical change-detection system: it only iterates dynamic/kinematic entities (`Without<StaticMarker>`) whose velocity components were *modified by user code this tick*. Remember why that works: stage 5 (`sync_transforms`) writes physics-produced velocities back with `bypass_change_detection()`, so those writes never fire `Changed` here. Anything this system sees is a genuine user edit: a kinematic platform's script, an impulse, a gameplay teleport-with-velocity.
 
 This is *the* supported way to move kinematic bodies (the [kinematic_elevator example](https://github.com/ItsPouria/bolt/blob/main/bolt-examples/src/bin/kinematic_elevator.rs) is nothing but a system that writes `LinearVelocity`).
 
@@ -175,7 +180,9 @@ pub fn apply_user_transforms(
 ) {
 ```
 
-Runs over entities whose `Transform` changed. Since `sync_transforms` (stage 5) suppresses change detection on its own writes, a match here means a *user* moved the entity. But a raw `Changed<Transform>` can also fire from stage 5's legitimate work in some edge orderings, so instead of teleporting blindly, it **verifies divergence against Jolt's authoritative state**:
+Runs over entities whose local `Transform` changed. Unlike velocity components, `sync_transforms` (stage 5) *intentionally mutates* `Transform` without bypassing change detection—because Bevy's transform propagation and renderer require `Changed<Transform>` to know that dynamic meshes moved. Consequently, every moving physical entity will fire `Changed<Transform>` on the following frame.
+
+To distinguish legitimate user teleports from normal physics motion, this system **verifies divergence against Jolt's authoritative state**:
 
 ```rust
 if let Some((world_pos, world_rot)) = physics_world.get_transform(body.0) {
@@ -187,7 +194,7 @@ if let Some((world_pos, world_rot)) = physics_world.get_transform(body.0) {
 }
 ```
 
-Only if ECS and Jolt genuinely disagree (beyond an epsilon) does it call `set_position_and_rotation`, core's teleport, which also wakes the sleeping body. Child entities get their world transform computed through `TransformHelper` first, so moving a *parent* correctly teleports the physical child through the hierarchy.
+Only if ECS and Jolt genuinely disagree beyond the divergence threshold does it call `set_position_and_rotation`, core's teleport, which also wakes the sleeping body. For child entities with local transform modifications, their world transform is resolved via `TransformHelper` before checking divergence against Jolt. (Note: in Bevy ECS, moving a *parent* modifies `parent.Transform` without triggering `Changed<Transform>` on children; hierarchy teleports are initiated by transforming the physical entity itself).
 
 Note the threshold: `1e-4` squared-distance on position and `1e-4` on the rotation dot product. This is a deliberate *coarser* epsilon than `sync_transforms` uses (next section); this system's job is catching real user edits, not fighting float noise.
 
@@ -332,18 +339,18 @@ The other two make the `RigidBody`/`Collider` components the *source of truth*:
 ```rust
 pub fn remove_jolt_body_on_rigidbody_removal(event: On<Remove<RigidBody>>, mut commands: Commands) {
     if let Ok(mut entity) = commands.get_entity(event.entity) {
-        entity.remove::<JoltBody>();
+        entity.remove::<(JoltBody, StaticMarker)>();
     }
 }
 
 pub fn remove_jolt_body_on_collider_removal(event: On<Remove<Collider>>, mut commands: Commands) {
     if let Ok(mut entity) = commands.get_entity(event.entity) {
-        entity.remove::<JoltBody>();
+        entity.remove::<(JoltBody, StaticMarker)>();
     }
 }
 ```
 
-Removing either component removes `JoltBody`, which fires the first observer, which destroys the body. A chain of three tiny reactions replaces what would otherwise be three polling systems; and because observers run within command flushes, a despawned entity's physics body is gone before the next `FixedUpdate`, with no window where a destroyed-entity handle could be used.
+Removing either component removes `JoltBody` (and cleans up any lingering `StaticMarker` so subsequent type transitions do not inherit stale sync filters), which fires the first observer, which destroys the body in Jolt. A chain of three tiny reactions replaces what would otherwise be three polling systems; and because observers run within command flushes, a despawned entity's physics body is gone before the next `FixedUpdate`, with no window where a destroyed-entity handle could be used.
 
 Why observers instead of a "sync orphaned handles" system? A poller would burn iterations every tick and, worse, would leave bodies alive for up to a tick after their entity vanished, during which their handles could still be addressed. Event-driven cleanup closes that window completely. What breaks without the observers: every `despawn()` leaks a C++ body until the world is dropped. That is the exact scenario `test_despawn_cleans_up_physics_body` (whose failure message is literally "MEMORY LEAK!") exists to prevent.
 

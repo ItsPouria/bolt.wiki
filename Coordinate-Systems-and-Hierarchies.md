@@ -147,7 +147,9 @@ pub fn spawn_physics_bodies(
             let mut entity_cmds = commands.entity(entity);
             entity_cmds.insert(JoltBody(id));
             if *rigidbody == RigidBody::Static {
-                entity_cmds.insert(crate::components::StaticMarker);
+                entity_cmds.insert(StaticMarker);
+            } else {
+                entity_cmds.remove::<StaticMarker>();
             }
         } else {
             error!("Failed to spawn physics body for entity {:?}", entity);
