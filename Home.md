@@ -18,7 +18,7 @@ These pages assume you know Rust syntax but not physics engines. Jargon is defin
 - [Systems & the FixedUpdate Pipeline](bolt-bevy-Systems): the `PhysicsSet` pipeline, change detection, and lifecycle observers
 
 ### Physics & Practice
-- [Physics Concepts](Physics-Concepts): gravity, motion types, velocities, damping, CCD, active vs. sleeping bodies
+- [Physics Concepts](Physics-Concepts): gravity, motion types, velocities, damping, CCD, active vs. sleeping bodies, determinism
 - [Testing Strategy](Testing-Strategy): the three test tiers, handle forging vs. contract tests, the headless benchmark
 - [Debugging & Performance: A WSL Case Study](Debugging-Performance-WSL): when "slow physics" is actually software rendering
 

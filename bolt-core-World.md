@@ -1,6 +1,6 @@
 # The Physics World: `bolt-core/src/world.rs`
 
-This page walks [`bolt-core/src/world.rs`](https://github.com/ItsPouria/bolt/blob/main/bolt-core/src/world.rs) top to bottom. It is the heart of Bolt: the `PhysicsWorld` type owns the actual C++ Jolt simulation, and everything else in the project is either its plumbing or its Bevy face. By the end you should be able to add a method to it yourself.
+This page walks [`bolt-core/src/world.rs`](https://github.com/ItsPouria/bolt/blob/master/bolt-core/src/world.rs) top to bottom. It is the heart of Bolt: the `PhysicsWorld` type owns the actual C++ Jolt simulation, and everything else in the project is either its plumbing or its Bevy face. By the end you should be able to add a method to it yourself.
 
 All quotes below are real code from the file, in file order.
 
@@ -60,7 +60,7 @@ What each field does:
 
 - **`max_bodies`** sizes Jolt's internal body storage. It is a hard cap, *not* a preallocation of that magnitude: you can set it high without paying the memory up front. It also sizes Bolt's slot tables ([§6](#6-is_valid-and-the-slot-table)), which *are* preallocated (~40 KB for the ID table at the default; the parallel `user_data` table adds ~80 KB). It is one of the two fields [`new`](#7-new-construction) validates (the other is `num_threads`, below): the legal range is **1..=8,388,608**, and anything else panics with an explanatory message *before* Jolt is touched — `max_bodies: 0` used to abort the process (SIGABRT, no output) inside `PhysicsSystem::Init`. The neighbors need no guard: `max_body_pairs`/`max_contact_constraints` are legal at `0` (probed — construction and drop survive).
 - **`max_body_pairs`** / **`max_contact_constraints`** cap how many potentially-colliding pairs and contact constraints Jolt will process/solve in a single step. Exceeding them doesn't crash the sim; Jolt ignores the overflow (bodies just fail to collide/constrain that step).
-- **`num_threads: -1`** asks Jolt's job system for one worker thread per logical core. Any positive number pins the count. It's the second validated field: anything below `-1` (say `-2`) is rejected by a readable Rust assert *before* the value reaches `JobSystemThreadPool`, which would otherwise abort or misbehave inside Jolt's initialization (pinned by `test_invalid_num_threads_panics_readably`).
+- **`num_threads: -1`** asks Jolt's job system for one worker thread per logical core. Any positive number pins the count. It's the second validated field: anything below `-1` (say `-2`) is rejected by a readable Rust assert *before* the value reaches `JobSystemThreadPool`, which would otherwise abort or misbehave inside Jolt's initialization (pinned by `test_invalid_num_threads_panics_readably`). Determinism note: when reproducibility matters, pin a fixed count — the per-core `-1` makes outcomes formally machine-dependent ([the guarantee and its scope](Physics-Concepts)).
 - **`temp_allocator_size_mb`** sizes the scratch allocator Jolt consumes during each `update`. The docs' rule of thumb: roughly 10 MB per few hundred active bodies.
 
 ---

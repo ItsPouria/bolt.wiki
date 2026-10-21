@@ -178,7 +178,7 @@ pub struct LinearVelocity(pub Vec3);
 pub struct AngularVelocity(pub Vec3);
 ```
 
-Newtype wrappers around `Vec3` with public inner fields: `.0` works, and `Deref`/`DerefMut` let you write `velocity.y = 2.0` directly (the [kinematic elevator example](https://github.com/ItsPouria/bolt/blob/main/bolt-examples/src/bin/kinematic_elevator.rs) leans on this). Units: meters/second linear, radians/second angular.
+Newtype wrappers around `Vec3` with public inner fields: `.0` works, and `Deref`/`DerefMut` let you write `velocity.y = 2.0` directly (the [kinematic elevator example](https://github.com/ItsPouria/bolt/blob/master/bolt-examples/src/bin/kinematic_elevator.rs) leans on this). Units: meters/second linear, radians/second angular.
 
 The doc comment promise is the whole [change-detection contract](bolt-bevy-Systems): *modify the component → the `apply_velocities` system notices (via `Changed<LinearVelocity>`) → writes it into Jolt before the next step*. This is how you drive kinematic bodies and apply impulses: they're just component writes.
 

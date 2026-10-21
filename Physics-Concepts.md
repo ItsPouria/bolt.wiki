@@ -144,6 +144,20 @@ The round trip back to the ECS is the [`user_data`](Glossary) payload doing its 
 
 ---
 
+## 8. Determinism: same inputs, same outputs — on one machine
+
+Replays, lockstep multiplayer, and golden-master tests all lean on one promise: run the simulation twice from the same initial state with the same inputs, and every body follows the identical trajectory. Bolt makes that promise *and documents its scope*, because the honest scope is narrower than the word "determinism" suggests.
+
+**The guarantee:** two identically-constructed worlds, stepped identically, agree **bit-exactly** — every body's position and rotation compared with `assert_eq!`, not an epsilon (an approximate comparison would forgive exactly the last-bit divergence this guarantee is about). The scope is **same-process, same-machine, same-build**: replays, lockstep simulation, repeatable tests — anything on one fixed platform. Cross-machine or cross-platform agreement is explicitly **not** claimed: different CPUs and Jolt builds may take different SIMD paths, and floating-point results depend on which path runs. Even within one build, divergence is conceivable in principle — Jolt spreads each `step()` across a job system, and solver arithmetic is order-sensitive — which is why the guarantee is *tested*, not assumed.
+
+**The probe.** [`bolt-core/tests/determinism.rs`](https://github.com/ItsPouria/bolt/blob/master/bolt-core/tests/determinism.rs) builds twin worlds — a static floor, a deliberately *crooked* 6-box tower (a perfectly symmetric stack can mask divergence), a sphere shot laterally into it, a spinning capsule — steps both side by side for 120 ticks (two simulated seconds of demolition), and asserts bit-exact transform agreement, body for body. It runs twice: once with `num_threads: 1` (the control) and once with `num_threads: 4` (the configuration that actually exercises Jolt's parallel solver). Fifty consecutive runs, zero flakes.
+
+One configuration rule follows directly: **for reproducible results, pin `num_threads` to a fixed count rather than `-1`.** `-1` means one worker per logical core ([`WorldConfig`](bolt-core-World)), so the thread count — and with it, formally, the outcome — becomes a property of whatever machine runs the replay. Pin the count, and any machine can reproduce it.
+
+One tie-back to [§3](#3-gravity-and-velocities): damping is part of the replayed state, so a replay is only bit-exact if bodies are re-spawned with the same damping values — one more reason analytic code prefers `0.0`.
+
+---
+
 ## Where to next
 
 - [The Physics World](bolt-core-World): `step()` and friends at the code level.

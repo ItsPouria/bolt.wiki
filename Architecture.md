@@ -45,7 +45,7 @@ Bolt is not one crate; it is two, with a deliberately strict boundary between th
 
 Three concrete payoffs:
 
-1. **Bolt works without Bevy.** [`bolt-examples/src/bin/headless_bench.rs`](https://github.com/ItsPouria/bolt/blob/main/bolt-examples/src/bin/headless_bench.rs) drives `bolt-core` directly (no window, no renderer, no ECS) and benchmarks 1000 simulated bodies. The same crate could power a server-side physics simulation or a different engine entirely. See [Testing Strategy](Testing-Strategy) for why this benchmark matters in practice.
+1. **Bolt works without Bevy.** [`bolt-examples/src/bin/headless_bench.rs`](https://github.com/ItsPouria/bolt/blob/master/bolt-examples/src/bin/headless_bench.rs) drives `bolt-core` directly (no window, no renderer, no ECS) and benchmarks 1000 simulated bodies. The same crate could power a server-side physics simulation or a different engine entirely. See [Testing Strategy](Testing-Strategy) for why this benchmark matters in practice.
 2. **The boundary keeps engine churn out of the physics core.** Bevy's API changes every release cycle. When that happens, only `bolt-bevy` (a few small files) needs updating. `bolt-core` compiles untouched.
 3. **Testability.** `bolt-core` can be unit-tested without spinning up a Bevy `App`, which keeps its test suite fast and focused (see [Testing Strategy](Testing-Strategy)).
 

@@ -51,7 +51,7 @@ Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_ac
 pub fn spawn_body(&mut self, request: BodySpawnRequest<'_>) -> Option<BodyHandle>
 ```
 
-The argument is **[`BodySpawnRequest`](https://github.com/ItsPouria/bolt/blob/main/bolt-bevy/src/world.rs)**, the Bevy-side parameter object — this page's old text documented a positional signature that had grown to ten arguments and promised it would "collapse into a bevy-side parameter object in a future pass." That pass happened ([#8](https://github.com/ItsPouria/bolt/issues/8)); the struct now carries everything the wrapper needs to convert one entity's components into a [`BodySpawn`](bolt-core-World):
+The argument is **[`BodySpawnRequest`](https://github.com/ItsPouria/bolt/blob/master/bolt-bevy/src/world.rs)**, the Bevy-side parameter object — this page's old text documented a positional signature that had grown to ten arguments and promised it would "collapse into a bevy-side parameter object in a future pass." That pass happened ([#8](https://github.com/ItsPouria/bolt/issues/8)); the struct now carries everything the wrapper needs to convert one entity's components into a [`BodySpawn`](bolt-core-World):
 
 ```rust
 #[derive(Debug, Clone, Copy)]
@@ -70,7 +70,7 @@ pub struct BodySpawnRequest<'a> {
 }
 ```
 
-It's a *borrowed* conversion vessel: `collider` and `rigidbody` are references into the entity's own components, so the [spawn system](bolt-bevy-Systems) builds one cheaply per entity without cloning anything. The named `position`/`rotation` fields replaced an anonymous `(Vec3, Quat)` tuple that had mechanically survived the collapse — a swap-proof of exactly the kind [decision 4](Architecture) exists to prevent. Damping rides along as plain `f32`s (the components are deref'd by the caller; see [Components](bolt-bevy-Components)). `BodySpawnRequest` is exported from the [prelude](https://github.com/ItsPouria/bolt/blob/main/bolt-bevy/src/prelude.rs) beside `PhysicsWorld`, since it's now part of the wrapper's public signature.
+It's a *borrowed* conversion vessel: `collider` and `rigidbody` are references into the entity's own components, so the [spawn system](bolt-bevy-Systems) builds one cheaply per entity without cloning anything. The named `position`/`rotation` fields replaced an anonymous `(Vec3, Quat)` tuple that had mechanically survived the collapse — a swap-proof of exactly the kind [decision 4](Architecture) exists to prevent. Damping rides along as plain `f32`s (the components are deref'd by the caller; see [Components](bolt-bevy-Components)). `BodySpawnRequest` is exported from the [prelude](https://github.com/ItsPouria/bolt/blob/master/bolt-bevy/src/prelude.rs) beside `PhysicsWorld`, since it's now part of the wrapper's public signature.
 
 Inside: `RigidBody` → `BodyType` via match, `collider.to_spec(scale)` bakes the geometry, `entity.to_bits()` becomes the `user_data` payload (so anything Jolt reports back can be mapped to an entity), and the assembled [`BodySpawn`](bolt-core-World) is handed to core. On failure it logs a `bevy::log::error!` with the entity and returns `None`: core reports failure silently as `None` (invalid collider dimensions, non-finite/negative [damping](bolt-core-World), world at capacity), and the Bevy layer is where logging policy lives. This is the pattern's second application: core got [`BodySpawn`](bolt-core-World), and now the wrapper got its own request type — same rule, no positional argument lists on either side of the boundary.
 
@@ -104,7 +104,7 @@ The raycast is pure delegation like its siblings — the same `Vec3`s in, an `Op
 pub use bolt_core::world::{BodyHandle, RayHit};
 ```
 
-with the [prelude](https://github.com/ItsPouria/bolt/blob/main/bolt-bevy/src/prelude.rs) publishing them beside `PhysicsWorld`:
+with the [prelude](https://github.com/ItsPouria/bolt/blob/master/bolt-bevy/src/prelude.rs) publishing them beside `PhysicsWorld`:
 
 ```rust
 pub use crate::world::{BodyHandle, BodySpawnRequest, PhysicsWorld, RayHit};
@@ -129,7 +129,7 @@ impl Plugin for BoltPlugin {
     fn build(&self, app: &mut App) {
 ```
 
-You construct it as `BoltPlugin::default()` or `BoltPlugin { config: PhysicsConfig { collision_steps: 4, ..Default::default() } }` (the [hello_world example](https://github.com/ItsPouria/bolt/blob/main/bolt-examples/src/bin/hello_world.rs) does the latter). `build` does five things, in order:
+You construct it as `BoltPlugin::default()` or `BoltPlugin { config: PhysicsConfig { collision_steps: 4, ..Default::default() } }` (the [hello_world example](https://github.com/ItsPouria/bolt/blob/master/bolt-examples/src/bin/hello_world.rs) does the latter). `build` does five things, in order:
 
 **1. Insert config if the user hasn't.**
 

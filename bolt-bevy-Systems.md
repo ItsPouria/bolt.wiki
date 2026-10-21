@@ -206,7 +206,7 @@ pub fn apply_velocities(
 
 The canonical change-detection system: it only iterates dynamic/kinematic entities (`Without<StaticMarker>`) whose velocity components were *modified by user code this tick*. Remember why that works: stage 5 (`sync_transforms`) writes physics-produced velocities back with `bypass_change_detection()`, so those writes never fire `Changed` here. Anything this system sees is a genuine user edit: a kinematic platform's script, an impulse, a gameplay teleport-with-velocity.
 
-This is *the* supported way to move kinematic bodies (the [kinematic_elevator example](https://github.com/ItsPouria/bolt/blob/main/bolt-examples/src/bin/kinematic_elevator.rs) is nothing but a system that writes `LinearVelocity`).
+This is *the* supported way to move kinematic bodies (the [kinematic_elevator example](https://github.com/ItsPouria/bolt/blob/master/bolt-examples/src/bin/kinematic_elevator.rs) is nothing but a system that writes `LinearVelocity`).
 
 ### `apply_user_transforms`: teleporting by moving the `Transform`
 
@@ -441,18 +441,20 @@ The other two make the `RigidBody`/`Collider` components the *source of truth*:
 ```rust
 pub fn remove_jolt_body_on_rigidbody_removal(event: On<Remove<RigidBody>>, mut commands: Commands) {
     if let Ok(mut entity) = commands.get_entity(event.entity) {
-        entity.remove::<(JoltBody, StaticMarker)>();
+        entity.try_remove::<(JoltBody, StaticMarker)>();
     }
 }
 
 pub fn remove_jolt_body_on_collider_removal(event: On<Remove<Collider>>, mut commands: Commands) {
     if let Ok(mut entity) = commands.get_entity(event.entity) {
-        entity.remove::<(JoltBody, StaticMarker)>();
+        entity.try_remove::<(JoltBody, StaticMarker)>();
     }
 }
 ```
 
 Removing either component removes `JoltBody` (and cleans up any lingering `StaticMarker` so subsequent type transitions do not inherit stale sync filters), which fires the first observer, which destroys the body in Jolt. A chain of three tiny reactions replaces what would otherwise be three polling systems; and because observers run within command flushes, a despawned entity's physics body is gone before the next `FixedUpdate`, with no window where a destroyed-entity handle could be used.
+
+Both `remove_*` observers use `try_remove` rather than plain `remove` — same semantics, minus one failure mode. They fire *mid-despawn*: the entity still exists while the observer runs, but the removals they queue apply only after `despawn()` has finished and the entity is gone — and Bevy 0.20's `EntityCommands::remove` warns when its command lands on an entity that no longer exists. Plain `remove` here meant two spurious warnings on *every* physics despawn ([#6](https://github.com/ItsPouria/bolt/issues/6)); `try_remove` is silent, and the [`despawn_quiet` suite](Testing-Strategy) pins the zero-warnings contract with log capture. (The spawn path deliberately keeps plain `remove` — there, a warning signals a real bug.)
 
 Why observers instead of a "sync orphaned handles" system? A poller would burn iterations every tick and, worse, would leave bodies alive for up to a tick after their entity vanished, during which their handles could still be addressed. Event-driven cleanup closes that window completely. What breaks without the observers: every `despawn()` leaks a C++ body until the world is dropped. That is the exact scenario `test_despawn_cleans_up_physics_body` (whose failure message is literally "MEMORY LEAK!") exists to prevent.
 

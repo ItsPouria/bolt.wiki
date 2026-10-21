@@ -56,13 +56,15 @@ The six tests, each a sentence of the public contract:
 
 The cross-world one deserves a note: cross-world use is documented as [*safe-but-wrong*](bolt-core-World) (validation runs against B's slot table, so the outcome depends on what occupies the same slot in B). The test doesn't assert *what* B returns for the foreign handle; it now drives the full read/write surface through it — the getters, `user_data`, all three setters — and asserts only that the interaction is memory-safe, panic-free, and leaves both worlds working through their own handles afterwards. If someone tightens handles to be world-scoped (e.g. a world ID baked into the handle), this test's assertion stays true and can be strengthened.
 
+The newest file in the tier, [`determinism.rs`](https://github.com/ItsPouria/bolt/blob/master/bolt-core/tests/determinism.rs), steps two identically-constructed worlds side by side — floor, crooked 6-box tower, a lateral sphere shot, a spinning capsule — for 120 ticks and asserts `assert_eq!` (**bit-exact**, deliberately not approximate) on every body transform, once with `num_threads: 1` and once with `4`. It pins the [determinism guarantee](Physics-Concepts) — same-process, same-machine, same-build agreement — through the public API alone, which is exactly what this tier exists for.
+
 **Limitation:** tier 2 sees only `bolt-core`'s API. It knows nothing about Bevy; it can't catch "the ECS systems leak bodies" or "gravity sync broke." That's the last tier.
 
 ---
 
 ## Tier 3: `bolt-bevy/tests/physics_loop.rs` (the end-to-end ECS tier)
 
-**Where:** `bolt-bevy/tests/physics_loop.rs`, a full Bevy `App` with `MinimalPlugins` + `TransformPlugin` + `BoltPlugin`, exercising the real [system pipeline](bolt-bevy-Systems) through `app.update()`.
+**Where:** `bolt-bevy/tests/physics_loop.rs`, a full Bevy `App` with `MinimalPlugins` + `TransformPlugin` + `BoltPlugin`, exercising the real [system pipeline](bolt-bevy-Systems) through `app.update()` — plus one smaller sibling, `despawn_quiet.rs`, described after the table.
 
 These tests are written the way a player would experience the engine: spawn entities with components, advance time, assert on `Transform`s. One test per promised behavior:
 
@@ -89,6 +91,8 @@ These tests are written the way a player would experience the engine: spawn enti
 | `test_collider_mutation_preserves_jolt_velocity_without_velocity_components` | Mutating the `Collider` in place on an entity with **no** velocity components respawns the body *velocity-continuously*: the Jolt-side velocity built by 0.5 s of falling carries into the replacement, so the body keeps falling instead of freezing mid-air |
 | `test_failed_respawn_keeps_previous_body_simulating` | A rejected mutation (negative-extent collider) keeps the previous `JoltBody` — same handle, still falling — and fixing the `Collider` afterwards respawns a fresh body with a new handle |
 | `test_mirrored_negative_scale_collider_spawns_and_falls` | A mirrored transform (`scale = Vec3::new(-2.0, 2.0, 2.0)`) takes `.abs()` of scale and normalizes the quaternion so the collider spawns and falls normally |
+
+**`despawn_quiet.rs`: pinning an absence.** The tier's newest file asserts a *nothing*: despawning a physics entity must log **zero warnings**. That's harder than it sounds — the warnings travel through the `log` facade, and `MinimalPlugins` carries no `LogPlugin`, so in an ordinary test they vanish unheard. The suite installs a capturing `log::Log` implementation (a `Once`-guarded global logger with thread-local sinks, since `cargo test` runs tests as parallel threads of one process), despawns a dynamic box and a static box, and asserts the captured buffer stays empty both times. It exists because the [`Remove` observers](bolt-bevy-Systems) once used plain `remove`, which warns when its queued command applies after the despawned entity is already gone; the observers now use `try_remove`, and this file turns "no warnings" from a hope into a CI-enforced contract.
 
 ### The `advance_time_safely` pattern, a Bevy testing lesson in itself
 
