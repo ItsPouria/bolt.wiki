@@ -1,12 +1,12 @@
 # Testing Strategy
 
-Bolt's tests are arranged in three tiers, each with a different job and a different relationship to `unsafe` and to privacy. Understanding *why* the tiers exist tells you where to put a new test, the most common contribution question. Run everything with:
+Bolt's tests are arranged in three tiers, each with a different job and a different relationship to `unsafe` and to privacy. Understanding *why* the tiers exist tells you where to put a new test, the most common contribution question. The tiers are the vertical structure — unit, contract, end-to-end; underneath them runs a fourth, horizontal axis: AddressSanitizer in CI, the memory-level net [at the bottom of this page](#under-all-three-tiers-addresssanitizer). Run everything with:
 
 ```bash
 cargo test --workspace
 ```
 
-(Per-crate commands, `--release` advice, and lint/CI checks are in the [README's testing guide](https://github.com/ItsPouria/bolt#-testing-development-guide).)
+(Per-crate commands and `--release` advice are in the [README's testing guide](https://github.com/ItsPouria/bolt#-testing-development-guide); what CI itself runs — every job and its reason — is documented on [CI Pipeline](CI-Pipeline).)
 
 ---
 
@@ -120,6 +120,28 @@ fn advance_time_safely(app: &mut App, total_duration: Duration) {
 
 ---
 
+## Under All Three Tiers: AddressSanitizer
+
+The tiers above are vertical: each one looks at the code from a different altitude. AddressSanitizer (ASan) is horizontal — a net stretched underneath all of them — and it gets its own CI job (the [asan job](CI-Pipeline); that page has the mechanics) because it catches the one bug class no tier can see.
+
+**What ASan is.** A memory-error detector built into the compiler toolchain — *not a crate*: nothing is added to `Cargo.toml`, it's a compiler flag. Compiling with it enabled instruments every memory access to check validity — a museum where every exhibit has an invisible tripwire. Trip a wire and you learn immediately, at the exact line, with stack traces that narrate the memory's life story: allocated *here*, freed *there*, used wrongly *now*. The bug classes it reports — heap-use-after-free, double-free, buffer overflows — are precisely the ones that otherwise manifest as "crashes elsewhere, later, or never."
+
+**Why Bolt specifically cares.** Rust's memory-safety guarantees stop at the [FFI boundary](Glossary). The bug class the [issue #3](https://github.com/ItsPouria/bolt/issues/3) soundness work fixed ([Architecture](Architecture) has the story) — destroying a Jolt body twice → C++ heap corruption — has *no Rust-visible symptom*: no panic, no error return, nothing any of the three tiers could assert on. Tier 1 white-boxes internals, tier 2 pins the public contract, tier 3 watches `Transform`s — all three assert on *values*, and all three would keep passing while memory corrupts underneath. For a crate whose selling point is soundness around a C++ runtime, ASan is the tool that extends checking across the boundary. In CI it runs `bolt-core`'s suite — the bolt-core half of tier 1 plus all of tier 2 — which is where the boundary lives.
+
+**How the CI job instruments both sides.** `RUSTFLAGS="-Zsanitizer=address"` covers the Rust side. `CFLAGS`/`CXXFLAGS="-fsanitize=address -fno-omit-frame-pointer"` flow through joltc-sys's CMake build (the cmake crate initializes `CMAKE_*_FLAGS` from those environment variables at configure time), so Jolt's C++ compiles instrumented too — and both sides share rustc's ASan runtime at link time, which is what makes the net seamless across the boundary. LeakSanitizer is on by default on Linux whenever ASan is enabled, so a clean test exit doubles as a leak check: bolt-core's teardown tests (a world dropped with live bodies, the mixed-body-type teardown suite) are leak tests whether they intend to be or not.
+
+**"A green run proves nothing until you verify instrumentation."** A sanitizer job that silently isn't instrumenting is a green checkmark over nothing, so the job's effectiveness was verified, not assumed:
+
+1. `-fsanitize=address` confirmed present in CMake's generated `flags.make` — for **both** the Jolt and the JoltC targets (instrumenting the wrapper without the engine would leave the boundary unguarded).
+2. ~2,887 `__asan` symbols in the compiled `libJolt.a`, including undefined references to `__asan_report_load4/8/16` — proof the C++ genuinely *calls* the sanitizer, not merely compiled near it.
+3. `ASAN_OPTIONS=verbosity=1` shows the runtime active inside the test process.
+
+With instrumentation confirmed, all 58 `bolt-core` tests ran green under the sanitizer. If you ever touch this job's flags, re-run that chain — the ethos generalizes: trust a detector only after you've watched it fire.
+
+**What it costs.** Roughly 2× runtime and 2–3× memory, in a compilation entirely separate from the normal build. That's why it's a dedicated CI job with its own cache slot and never flags on the default build — the [CI page](CI-Pipeline) documents the job's shape and its two quirks (the explicit host `--target` that keeps proc-macros uninstrumented, and nightly as a visitor rather than a migration).
+
+---
+
 ## The Headless Benchmark: `bolt-examples/src/bin/headless_bench.rs`
 
 Not a test but a measurement tool, and the proof of the [zero-Bevy-dependency claim](Architecture): its imports are `bolt_core`, `glam`, `std`. No window, no renderer, no ECS.
@@ -155,6 +177,7 @@ Rule of thumb for when to reach for it: whenever physics performance is *in ques
 - New **public API guarantee** about handle/world behavior? Tier 2: express it through the public API only.
 - New **user-facing behavior** (a component, a system rule)? Tier 3: spawn entities, advance time safely, assert on `Transform`s.
 - **Performance** question? The bench, never a test.
+- New `unsafe` or a new **teardown/lifecycle path**? Write it in the tier it belongs to — and remember CI double-checks `bolt-core`'s whole suite under [AddressSanitizer](#under-all-three-tiers-addresssanitizer): exercise the dangerous lifecycle and the net checks the memory underneath.
 
 ---
 
@@ -162,4 +185,5 @@ Rule of thumb for when to reach for it: whenever physics performance is *in ques
 
 - [The Physics World](bolt-core-World): the internals tier 1 white-boxes.
 - [Systems](bolt-bevy-Systems): the pipeline tier 3 exercises.
+- [CI Pipeline](CI-Pipeline): every job that runs all of this on each push, and why each exists.
 - [Debugging & Performance: A WSL Case Study](Debugging-Performance-WSL): the bench in action.

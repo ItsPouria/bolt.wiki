@@ -6,6 +6,10 @@ Every piece of jargon used in this wiki, alphabetically. Each entry answers thre
 
 A body currently being simulated (awake). See [Sleeping body](#sleeping-body). Bolt exposes it as [`is_active`](bolt-core-World). What breaks without the concept: you'd run expensive per-body logic on the thousands of bodies that are actually motionless.
 
+### AddressSanitizer (ASan)
+
+A memory-error detector built into the compiler toolchain — a compiler flag, not a crate. Instrumented builds check every memory access and report heap-use-after-free, double-free, and buffer overflows at the exact line they happen, with allocated-by/freed-by stack traces. Bolt's CI runs `bolt-core`'s suite under ASan with *both sides of the FFI boundary instrumented* (Rust via `RUSTFLAGS`, Jolt's C++ via `CFLAGS`/`CXXFLAGS`), because Rust's guarantees stop at the [FFI](#ffi-foreign-function-interface) and none of the [test tiers](Testing-Strategy) can see silent C++ heap corruption. See [Testing Strategy](Testing-Strategy) and [CI Pipeline](CI-Pipeline). *What breaks without it:* a double-destroy of a Jolt body corrupts the C++ heap with no panic and no error — the crash surfaces elsewhere, later, or never.
+
 ### [`ApplyDeferred`](bolt-bevy-Systems)
 
 Bevy's built-in system that forces all queued `Commands` (component inserts, spawns…) to be applied at that exact point in a schedule. *Why it's here:* Bolt places it right after the Spawn stage so `JoltBody` is visible to the same tick's later systems. *What breaks without it:* a newly spawned or respawned entity's initial velocity would be silently skipped for one tick.

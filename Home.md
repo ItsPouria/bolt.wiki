@@ -19,7 +19,8 @@ These pages assume you know Rust syntax but not physics engines. Jargon is defin
 
 ### Physics & Practice
 - [Physics Concepts](Physics-Concepts): gravity, motion types, velocities, damping, CCD, active vs. sleeping bodies, determinism
-- [Testing Strategy](Testing-Strategy): the three test tiers, handle forging vs. contract tests, the headless benchmark
+- [Testing Strategy](Testing-Strategy): the three test tiers, handle forging vs. contract tests, the headless benchmark, and the AddressSanitizer net underneath
+- [CI Pipeline](CI-Pipeline): every job in `ci.yml` — the bug class each guards against, and the workflow-level hardening (`--locked`, least privilege, cancellation)
 - [Debugging & Performance: A WSL Case Study](Debugging-Performance-WSL): when "slow physics" is actually software rendering
 
 ### Reference
