@@ -294,7 +294,7 @@ Two inputs: the **fixed** timestep from `Time<Fixed>` (not the frame's variable 
 
 ## 6. Stage 5: `sync_transforms` (results flow back up)
 
-The largest system. Its query:
+The largest system. Its main query:
 
 ```rust
 mut query: Query<
@@ -309,9 +309,9 @@ mut query: Query<
 >,
 ```
 
-`Without<StaticMarker>`: statics are excluded *architecturally* (see the [marker's rationale](bolt-bevy-Components)). Everything else gets its transform (and velocities) rewritten from the simulation every tick — subject to one gate, below.
+`Without<StaticMarker>`: statics are excluded *architecturally* (see the [marker's rationale](bolt-bevy-Components)). Everything else gets its transform rewritten from the simulation every tick; only *velocity mirroring* is gated on the body being active, below.
 
-Beyond the query, the system takes two parameters that close the loop with [`apply_user_transforms`](#3-stage-2-apply_velocities-user-edits-flow-down): `last_sync_tick: Option<ResMut<LastPhysicsSyncTick>>` and Bevy's `SystemChangeTick`. Its first action each run is to stamp its own change tick into the resource:
+Beyond the main query, the system takes five parameters. Two close the loop with [`apply_user_transforms`](#3-stage-2-apply_velocities-user-edits-flow-down): `last_sync_tick: Option<ResMut<LastPhysicsSyncTick>>` and Bevy's `SystemChangeTick`. The other three feed the child-entity branch: `physics_world: Res<PhysicsWorld>` supplies body poses (including those of physics-body parents), and the two *parent-frame* queries — `parent_bodies: Query<&JoltBody, With<RigidBody>>` and `plain_hierarchy: Query<(Option<&ChildOf>, &Transform), Without<RigidBody>>` — are the ingredients of the fresh parent frame documented [below](#children-a-fresh-parent-frame-computed-in-the-tick). Its first action each run is to stamp its own change tick into the resource:
 
 ```rust
 if let Some(mut sync_tick) = last_sync_tick {
@@ -321,27 +321,33 @@ if let Some(mut sync_tick) = last_sync_tick {
 
 That's the write side of the tick-skip: every `Changed<Transform>` this system produces carries exactly this tick, which is how `apply_user_transforms` recognizes engine writes without a heuristic (the read side is [documented above](#lastphysicssynctick-skipping-engine-writes-by-tick)).
 
-### The `is_active` gate: asleep means untouched
+### The `is_active` gate: asleep means no velocity mirroring
 
 The first thing the per-body loop does is ask Jolt whether the body is actually simulating:
 
 ```rust
-if !physics_world.is_active(body.0) {
-    if let Some(mut velocity) = lin_vel {
+let active = physics_world.is_active(body.0);
+
+if !active {
+    // A sleeping (or otherwise inactive) body has no Jolt-side
+    // velocity to mirror: zero the components without tripping
+    // change detection, as user code never wrote them.
+    if let Some(velocity) = lin_vel.as_mut() {
         if velocity.0 != Vec3::ZERO {
             velocity.bypass_change_detection().0 = Vec3::ZERO;
         }
     }
-    if let Some(mut velocity) = ang_vel {
+    if let Some(velocity) = ang_vel.as_mut() {
         if velocity.0 != Vec3::ZERO {
             velocity.bypass_change_detection().0 = Vec3::ZERO;
         }
     }
-    continue;
 }
 ```
 
-Inactive bodies — asleep ones (statics never even arrive, thanks to `Without<StaticMarker>`; a stale handle also reports inactive) — skip the transform write-back entirely: nothing is producing motion, so there is nothing to sync, and writing would only dirty the component. Their velocity components are zeroed so gameplay code reading `LinearVelocity` doesn't see a stale launch velocity from before the body fell asleep — zeroed through `bypass_change_detection()`, so the zeroing doesn't masquerade as a user edit and echo back into Jolt via `apply_velocities`. What [sleeping means physically](Physics-Concepts): the simulation has parked the body; its ground truth is "not moving." Both zeroing writes are guarded by `!= Vec3::ZERO` so an already-zero component isn't even nominally written.
+Note what's *missing*: a `continue`. The gate covers velocity mirroring only — transform sync runs for sleeping bodies too. A sleeping body's own Jolt pose is fixed, but its **parent's frame may be moving**, and the local re-expression has to keep up or the ECS mirror drifts along with the parent ([#4](https://github.com/ItsPouria/bolt/issues/4)). An earlier version skipped inactive bodies entirely, which froze a sleeping child's local `Transform` while its parent kept moving — invisible until the parent-frame fix landed, because that bug's spurious teleports had been keeping children artificially awake (a force-free dynamic body [sleeps after 0.5 s](Physics-Concepts)). What [sleeping means physically](Physics-Concepts): the simulation has parked the body; its ground truth is "not moving."
+
+What the gate still does: zero the velocity components of inactive bodies — asleep ones (statics never even arrive, thanks to `Without<StaticMarker>`; a stale handle also reports inactive) — so gameplay code reading `LinearVelocity` doesn't see a stale launch velocity from before the body fell asleep. The zeroing goes through `bypass_change_detection()`, so it doesn't masquerade as a user edit and echo back into Jolt via `apply_velocities`, and both writes are guarded by `!= Vec3::ZERO` so an already-zero component isn't even nominally written.
 
 ### The write-back with a deadband
 
@@ -361,28 +367,40 @@ if transform.translation.distance_squared(world_pos) > POS_EPSILON_SQ
 }
 ```
 
-The deadband skips writes for bodies that moved a fraction of a millimeter: sleeping/stacked bodies would otherwise generate dirty writes every tick, which matters both for performance and because a `Changed<Transform>` would hand [`apply_user_transforms`](#3-stage-2-apply_velocities-user-edits-flow-down) an entity to run its tick comparison against — wasted work for an engine write that would be skipped anyway. (The `is_active` gate above handles the *sleeping* half of that; the deadband handles bodies that are awake but sub-epsilon still.)
+The deadband skips writes for bodies whose pose didn't meaningfully change: sleeping/stacked bodies would otherwise generate dirty writes every tick, which matters both for performance and because a `Changed<Transform>` would hand [`apply_user_transforms`](#3-stage-2-apply_velocities-user-edits-flow-down) an entity to run its tick comparison against — wasted work for an engine write that would be skipped anyway. For a sleeping *root* body this comparison comes up equal every tick (nothing moves it; the gate above only silenced its velocity mirroring), so the deadband is what keeps a parked body write-free; for an awake body it absorbs sub-epsilon float noise.
 
-### Children: the inverse-affine trick
+### Children: a fresh parent frame, computed in the tick
 
-For entities with a parent, writing Jolt's *world* coordinates into a *local* `Transform` would double-transform them (the full math is in [Coordinate Systems](Coordinate-Systems-and-Hierarchies)). The code builds the world affine, multiplies by the inverse of the parent's global affine, and decomposes:
+For entities with a parent, writing Jolt's *world* coordinates into a *local* `Transform` would double-transform them (the full math is in [Coordinate Systems](Coordinate-Systems-and-Hierarchies)). The code still builds the world affine, multiplies by the inverse of the parent's world affine, and decomposes — but *where the parent affine comes from* is the interesting part:
 
 ```rust
-if let Some(parent_global) = child_of.and_then(|c| parents.get(c.parent()).ok()) {
+let parent_affine = child_of.and_then(|c| {
+    compute_world_affine(c.parent(), &parent_bodies, &plain_hierarchy, &physics_world)
+});
+if let Some(parent_affine) = parent_affine {
     let world_affine = Affine3A::from_rotation_translation(world_rot, world_pos);
-    let local_affine = parent_global.affine().inverse() * world_affine;
+    let local_affine = parent_affine.inverse() * world_affine;
     let (_, local_rotation, local_translation) =
         local_affine.to_scale_rotation_translation();
     // …epsilon-checked write of local_rotation/local_translation…
 }
 ```
 
-The scale component is discarded (`_`): physics shapes had scale [baked in at spawn](bolt-bevy-Components), and re-deriving a local scale here would fight with the way Bevy propagates it. That page's two hierarchy tests (`test_child_entity_spawns_at_world_coordinates`, `test_child_entity_dynamic_sync_transforms`) pin this behavior end-to-end.
+**Why not just read the parent's `GlobalTransform`?** Because inside `FixedUpdate` it is one frame behind: Bevy's transform propagation runs in `PostUpdate`, so a parent that moved *this* tick carries a stale `GlobalTransform` exactly when `sync_transforms` runs. Dividing the child's fresh Jolt pose by that stale frame leaves an error equal to the parent's per-tick motion — and [`apply_user_transforms`](#3-stage-2-apply_velocities-user-edits-flow-down) fed that error back into Jolt as a teleport, every tick, compounding it: a force-free dynamic child drifted ~0.48 m along with a 1 m/s parent over 1 s ([#4](https://github.com/ItsPouria/bolt/issues/4)). The conceptual frame: for a dynamic body, **physics owns the world position; the hierarchy only owns how it is spelled in local coordinates**. A child's local `Transform` changes every tick precisely so its world position can stand still.
+
+So the parent's world frame is computed fresh inside the tick, by the private helper `compute_world_affine`:
+
+- **A parent that is itself a physics body** (has `JoltBody` + `RigidBody`, any motion type — including static) contributes its pose straight from `physics_world.get_transform()`: the authoritative Jolt pose, already world-space. Any ancestor walk **stops at the first physics body** — nothing above it can change the result.
+- **A plain (non-physics) parent** composes its local `Transform` up the ancestor chain (again stopping at the first physics body or the root), through the `plain_hierarchy` query introduced [above](#6-stage-5-sync_transforms-results-flow-back-up).
+
+That query's `Without<RigidBody>` filter is the whole trick. A system holding `&mut Transform` cannot also read `Transform` through another query — Bevy rejects the conflicting access — and the obvious tool, `TransformHelper`, panics at runtime with error B0001 here for exactly that reason: internally it queries `&Transform` on every entity in the world. The old stale-component read wasn't carelessness; `GlobalTransform` was the *only* conflict-free frame a single-pass `Transform` writer could get. Filtering the helper query `Without<RigidBody>` makes its reads disjoint from the mutation by construction — physics entities are exactly the entities it skips — so a fresh frame needs no `ParamSet` and no system split.
+
+The scale component is still discarded (`_`): physics shapes had scale [baked in at spawn](bolt-bevy-Components), and re-deriving a local scale here would fight with the way Bevy propagates it. The hierarchy tests pin this end-to-end: `test_child_entity_spawns_at_world_coordinates` and `test_child_entity_dynamic_sync_transforms` cover the static cases, and `test_child_of_moving_parent_holds_world_position` pins the fresh-frame fix itself — a force-free dynamic child of a drifting parent holds its world position to within a millimeter ([Tier 3 table](Testing-Strategy)).
 
 ### Velocity write-back: `bypass_change_detection`
 
 ```rust
-if lin_vel.is_some() || ang_vel.is_some() {
+if active && (lin_vel.is_some() || ang_vel.is_some()) {
     if let Some((jolt_lin_vel, jolt_ang_vel)) =
         physics_world.get_linear_and_angular_velocity(body.0)
     {
@@ -400,7 +418,7 @@ if lin_vel.is_some() || ang_vel.is_some() {
 }
 ```
 
-After the simulation, the ECS velocity components are overwritten with what the engine actually produced, so your gameplay code reading `LinearVelocity` sees ground truth (a box that hit the floor reports zero, not the launch velocity). Both components are filled from one combined getter — core's [`get_linear_and_angular_velocity`](bolt-core-World), which reads both values under a single body-lock acquisition instead of two — guarded by the `lin_vel.is_some() || ang_vel.is_some()` check so bodies with neither component skip the FFI call entirely. The crucial detail is `bypass_change_detection()`:
+After the simulation, the ECS velocity components are overwritten with what the engine actually produced, so your gameplay code reading `LinearVelocity` sees ground truth (a box that hit the floor reports zero, not the launch velocity). The `active &&` prefix is the [gate from above](#the-is_active-gate-asleep-means-no-velocity-mirroring) doing its second job: a sleeping body has no Jolt-side velocity to mirror — its components were already zeroed — so the getter isn't even called. Both components are filled from one combined getter — core's [`get_linear_and_angular_velocity`](bolt-core-World), which reads both values under a single body-lock acquisition instead of two — guarded by the `lin_vel.is_some() || ang_vel.is_some()` check so bodies with neither component skip the FFI call entirely. The crucial detail is `bypass_change_detection()`:
 
 > `bypass_change_detection()` mutates the component *without* updating its change tick. From Bevy's perspective, nobody touched it.
 

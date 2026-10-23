@@ -117,10 +117,11 @@ Bolt's window into this is `is_active(handle)` ("awake and simulated"):
 
 Uses: skip custom per-body logic for sleeping bodies, count "how much is actually simulating right now" for perf HUDs, or trigger "everyone's asleep, advance the cutscene" logic.
 
-Two interactions worth knowing:
+Three interactions worth knowing:
 
 - **Teleporting wakes.** [`set_position_and_rotation`](bolt-core-World) passes `JPC_ACTIVATION_ACTIVATE`; a teleported body is force-awake (otherwise it might "move" while asleep and never re-collide).
 - **Layer filters are why sleeping is safe**: a sleeping body still sits in the broadphase tree, so an awake body moving into its space wakes it. Sleep is an optimization of *work*, not an exclusion from *collision*.
+- **In Bolt, a sleeping body's ECS mirror keeps updating.** `sync_transforms` keeps re-expressing a sleeping body's `Transform` every tick even though its Jolt pose is fixed — its *parent's* frame may be moving, and the local coordinates have to keep up. Only velocity mirroring stops when a body sleeps (the components read zero). The mechanics are on the [Systems page](bolt-bevy-Systems).
 
 ---
 

@@ -196,7 +196,7 @@ The world-space `position`/`rotation` go straight into the [`BodySpawnRequest`](
 ---
 
 ### Phase 2: Synchronizing Transforms Back to Bevy (`sync_transforms`)
-After Jolt advances time during `FixedUpdate`, Bolt writes Jolt's results back to Bevy. The hierarchy branch below is the inverse-affine trick; the full system also stamps its run tick into `LastPhysicsSyncTick` (so engine writes are recognizable downstream), gates each body on `is_active` (asleep ⇒ zero the velocities, touch nothing else), epsilon-guards every write (to avoid dirtying unchanged bodies), and syncs velocities with change detection bypassed:
+After Jolt advances time during `FixedUpdate`, Bolt writes Jolt's results back to Bevy. The hierarchy branch below is the inverse-affine trick — with the parent's world affine computed *fresh inside the tick* rather than read from the parent's `GlobalTransform` (one propagation behind in `FixedUpdate`; [the full story](bolt-bevy-Systems)). The rest of the system stamps its run tick into `LastPhysicsSyncTick` (so engine writes are recognizable downstream), zeroes sleeping bodies' velocities while *continuing* their transform sync (a sleeping body's own pose is fixed, but its parent's frame may be moving), epsilon-guards every write (to avoid dirtying unchanged bodies), and syncs velocities with change detection bypassed:
 
 ```rust
 // bolt-bevy/src/systems.rs
@@ -213,7 +213,15 @@ pub fn sync_transforms(
         ),
         (With<RigidBody>, Without<StaticMarker>),
     >,
-    parents: Query<&GlobalTransform>,
+    // Parents that are physics bodies: their world pose comes from Jolt
+    // directly — fresher than any ECS read, and it touches no `Transform`,
+    // so it cannot conflict with the `&mut Transform` above.
+    parent_bodies: Query<&JoltBody, With<RigidBody>>,
+    // Non-physics ancestors only. `Without<RigidBody>` keeps this query's
+    // `&Transform` reads disjoint from the `&mut Transform` above by
+    // construction — a fresh parent frame without a B0001 borrow conflict
+    // and without a `ParamSet`.
+    plain_hierarchy: Query<(Option<&ChildOf>, &Transform), Without<RigidBody>>,
     physics_world: Res<PhysicsWorld>,
     last_sync_tick: Option<ResMut<LastPhysicsSyncTick>>,
     system_change_tick: bevy::ecs::system::SystemChangeTick,
@@ -222,30 +230,40 @@ pub fn sync_transforms(
         sync_tick.0 = Some(system_change_tick.this_run());
     }
 
-    for (mut transform, child_of, body, lin_vel, ang_vel) in query.iter_mut() {
-        // Inactive (asleep) bodies: zero the velocity components silently and
-        // skip the transform write-back entirely.
-        if !physics_world.is_active(body.0) {
-            if let Some(mut velocity) = lin_vel {
+    for (mut transform, child_of, body, mut lin_vel, mut ang_vel) in query.iter_mut() {
+        let active = physics_world.is_active(body.0);
+
+        if !active {
+            // A sleeping (or otherwise inactive) body has no Jolt-side
+            // velocity to mirror: zero the components without tripping
+            // change detection, as user code never wrote them.
+            if let Some(velocity) = lin_vel.as_mut() {
                 if velocity.0 != Vec3::ZERO {
                     velocity.bypass_change_detection().0 = Vec3::ZERO;
                 }
             }
-            if let Some(mut velocity) = ang_vel {
+            if let Some(velocity) = ang_vel.as_mut() {
                 if velocity.0 != Vec3::ZERO {
                     velocity.bypass_change_detection().0 = Vec3::ZERO;
                 }
             }
-            continue;
         }
 
+        // Transform sync runs for sleeping bodies too: a sleeping body's
+        // Jolt pose is fixed, but its parent's frame may be moving, and the
+        // local re-expression must continue or the ECS mirror drifts along
+        // with the parent (#4). Stale handles return None and skip all of
+        // this; a sleeping root body compares equal and writes nothing.
         if let Some((world_pos, world_rot)) = physics_world.get_transform(body.0) {
             const POS_EPSILON_SQ: f32 = 1e-6;
             const ROT_EPSILON: f32 = 1e-5;
 
-            if let Some(parent_global) = child_of.and_then(|c| parents.get(c.parent()).ok()) {
+            let parent_affine = child_of.and_then(|c| {
+                compute_world_affine(c.parent(), &parent_bodies, &plain_hierarchy, &physics_world)
+            });
+            if let Some(parent_affine) = parent_affine {
                 let world_affine = Affine3A::from_rotation_translation(world_rot, world_pos);
-                let local_affine = parent_global.affine().inverse() * world_affine;
+                let local_affine = parent_affine.inverse() * world_affine;
                 let (_, local_rotation, local_translation) =
                     local_affine.to_scale_rotation_translation();
 
@@ -264,7 +282,7 @@ pub fn sync_transforms(
                 }
             }
 
-            if lin_vel.is_some() || ang_vel.is_some() {
+            if active && (lin_vel.is_some() || ang_vel.is_some()) {
                 if let Some((jolt_lin_vel, jolt_ang_vel)) =
                     physics_world.get_linear_and_angular_velocity(body.0)
                 {
@@ -285,13 +303,54 @@ pub fn sync_transforms(
 }
 ```
 
+The parent affine itself comes from a private helper in the same file, `compute_world_affine` — the piece that makes the formula honest inside `FixedUpdate`:
+
+```rust
+fn compute_world_affine(
+    entity: Entity,
+    parent_bodies: &Query<&JoltBody, With<RigidBody>>,
+    plain_hierarchy: &Query<(Option<&ChildOf>, &Transform), Without<RigidBody>>,
+    physics_world: &PhysicsWorld,
+) -> Option<Affine3A> {
+    // Physics body: its Jolt pose *is* its world transform.
+    if let Ok(body) = parent_bodies.get(entity) {
+        return physics_world
+            .get_transform(body.0)
+            .map(|(pos, rot)| Affine3A::from_rotation_translation(rot, pos));
+    }
+
+    // Plain entity: compose its local transform up the ancestor chain.
+    let (child_of, transform) = plain_hierarchy.get(entity).ok()?;
+    let mut affine = transform.compute_affine();
+    let mut ancestor = child_of.map(|child_of| child_of.parent());
+
+    while let Some(entity) = ancestor {
+        if let Ok(body) = parent_bodies.get(entity) {
+            // A physics ancestor's Jolt pose is world-space: compose it in
+            // front and stop — nothing above it can change the result.
+            let (pos, rot) = physics_world.get_transform(body.0)?;
+            affine = Affine3A::from_rotation_translation(rot, pos) * affine;
+            break;
+        }
+
+        let (ancestor_child_of, ancestor_transform) = plain_hierarchy.get(entity).ok()?;
+        affine = ancestor_transform.compute_affine() * affine;
+        ancestor = ancestor_child_of.map(|child_of| child_of.parent());
+    }
+
+    Some(affine)
+}
+```
+
+The key property: $\mathbf{M}_{\text{parent}}^{\text{world}}$ in the formula above is never the parent's `GlobalTransform` component — propagation refreshes that only in `PostUpdate`, so inside `FixedUpdate` it lags a moving parent by one tick, and dividing it out dragged children along (the double-transformation bug's subtler cousin). Instead, a physics-body parent contributes its authoritative Jolt pose directly (already world-space, so the walk stops there), and plain non-physics parents compose their locals up a `Without<RigidBody>`-filtered query — fresh data, disjoint from the system's `&mut Transform`. Why the query must be shaped that way (a `TransformHelper` here panics with B0001) is on the [Systems page](bolt-bevy-Systems).
+
 Details worth noticing:
 
 - `body.0` is the entity's opaque [`BodyHandle`](bolt-core-World) (inside the `JoltBody` component); the world validates it on every call, so a despawned entity's handle returns `None` rather than touching a recycled body.
 - Statics are excluded by `Without<StaticMarker>`: their transforms never sync, so user repositioning of scenery isn't clobbered.
 - The tick stamp into `LastPhysicsSyncTick` at the top is what lets [`apply_user_transforms`](bolt-bevy-Systems) recognize these writes as engine output rather than user teleports.
-- The `is_active` gate: a sleeping body's ground truth is "not moving," so its velocities are zeroed (change-detection bypassed, so the zeroing doesn't echo back into Jolt) and its transform is left alone.
-- The write-back skips sub-epsilon changes, so resting (awake-but-still) bodies don't generate change-detection noise every tick.
+- The `is_active` gate: a sleeping body's ground truth is "not moving," so its velocity mirroring stops — components zeroed, change-detection bypassed so the zeroing doesn't echo back into Jolt. Its *transform* sync continues: the pose is fixed, but the parent's frame may be moving, and the local spelling must keep up.
+- The write-back skips sub-epsilon changes, so resting (awake-but-still) and sleeping bodies don't generate change-detection noise every tick.
 - The velocity write-back reads both components through one combined `get_linear_and_angular_velocity` call — a single body-lock acquisition — and uses `bypass_change_detection()` so physics-produced velocities don't masquerade as user edits ([full pipeline](bolt-bevy-Systems)).
 
 ---
@@ -307,5 +366,8 @@ Bolt includes integration tests in `bolt-bevy/tests/physics_loop.rs` to guarante
    - Spawns a dynamic child attached to a static parent.
    - Lets gravity pull the child down.
    - Asserts that `sync_transforms` computes a negative local $Y$ offset relative to the parent, preventing double-transformation drift.
+3. **`test_child_of_moving_parent_holds_world_position`**:
+   - Zero gravity; a dynamic parent drifts at 1 m/s; a force-free dynamic child spawns at world `(2, 10, 0)`.
+   - Asserts the parent really moved (precondition: > 0.8 m in 1 s), then that the child's world position is still within 1 mm of spawn — a moving parent must not drag its children ([the fresh-parent-frame mechanism](bolt-bevy-Systems)).
 
 See [Testing Strategy](Testing-Strategy) for the full test tiers, and [Systems](bolt-bevy-Systems) for the pipeline these tests exercise.
