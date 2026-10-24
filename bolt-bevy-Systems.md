@@ -65,7 +65,7 @@ pub fn spawn_physics_bodies(
         ),
         Or<(Changed<RigidBody>, Changed<Collider>)>,
     >,
-    transform_helper: bevy::transform::helper::TransformHelper,
+    transform_helper: TransformHelper,
     mut physics_world: ResMut<PhysicsWorld>,
 ) {
 ```
@@ -216,7 +216,7 @@ Also in `ApplyVelocities`, explicitly `.after(apply_velocities)`:
 pub fn apply_user_transforms(
     mut physics_world: ResMut<PhysicsWorld>,
     query: Query<(Entity, &JoltBody, Ref<Transform>, Option<&ChildOf>), Changed<Transform>>,
-    transform_helper: bevy::transform::helper::TransformHelper,
+    transform_helper: TransformHelper,
     last_sync_tick: Option<Res<LastPhysicsSyncTick>>,
 ) {
 ```
@@ -258,6 +258,8 @@ if let Some((world_pos, world_rot)) = physics_world.get_transform(body.0)
 ```
 
 Only if ECS and Jolt genuinely disagree does it call `set_position_and_rotation`, core's teleport, which also wakes the sleeping body. The threshold — `1e-6` squared-distance on position, `1e-5` on the rotation dot product — now matches `sync_transforms`' write-back deadband exactly; its job is absorbing float noise, not classifying writes. The tightening is observable: the old `1e-4` squared-distance floor ignored any nudge smaller than a centimeter, and the unit test `test_apply_user_transforms_small_nudge_after_sync` (in this file's test module) now nudges an entity by **5 mm** after a `sync_transforms` run and asserts the teleport lands in Jolt. For child entities with local transform modifications, their world transform is resolved via `TransformHelper` before checking divergence against Jolt. (Note: in Bevy ECS, moving a *parent* modifies `parent.Transform` without triggering `Changed<Transform>` on children; hierarchy teleports are initiated by transforming the physical entity itself).
+
+**Known limitation:** for a child whose ancestor chain contains a *moving physics body*, that `TransformHelper` resolution reads `GlobalTransform` state one propagation behind inside `FixedUpdate`, so each user edit can teleport the body to a pose one tick stale relative to the ancestor's true Jolt frame. The error is bounded per edit and does not compound — the next sync re-expresses the local against the fresh frame — but it is real. The fix plan reuses `compute_world_affine` on the *parent* (calling it on the entity itself would return its Jolt pose and discard the user's edit); it's tracked in [#11](https://github.com/ItsPouria/bolt/issues/11).
 
 ---
 
@@ -311,7 +313,7 @@ mut query: Query<
 
 `Without<StaticMarker>`: statics are excluded *architecturally* (see the [marker's rationale](bolt-bevy-Components)). Everything else gets its transform rewritten from the simulation every tick; only *velocity mirroring* is gated on the body being active, below.
 
-Beyond the main query, the system takes five parameters. Two close the loop with [`apply_user_transforms`](#3-stage-2-apply_velocities-user-edits-flow-down): `last_sync_tick: Option<ResMut<LastPhysicsSyncTick>>` and Bevy's `SystemChangeTick`. The other three feed the child-entity branch: `physics_world: Res<PhysicsWorld>` supplies body poses (including those of physics-body parents), and the two *parent-frame* queries — `parent_bodies: Query<&JoltBody, With<RigidBody>>` and `plain_hierarchy: Query<(Option<&ChildOf>, &Transform), Without<RigidBody>>` — are the ingredients of the fresh parent frame documented [below](#children-a-fresh-parent-frame-computed-in-the-tick). Its first action each run is to stamp its own change tick into the resource:
+Beyond the main query, the system takes six parameters. Two close the loop with [`apply_user_transforms`](#3-stage-2-apply_velocities-user-edits-flow-down): `last_sync_tick: Option<ResMut<LastPhysicsSyncTick>>` and Bevy's `SystemChangeTick`. The other four feed the child-entity branch: `physics_world: Res<PhysicsWorld>` supplies body poses (including those of physics-body parents), and the three *parent-frame* queries — `parent_bodies: Query<&JoltBody, With<RigidBody>>`, `body_globals: Query<&GlobalTransform, With<RigidBody>>` (physics bodies' ECS scale — Jolt never sees scale, so the frame gets it from here), and `plain_hierarchy: Query<(Option<&ChildOf>, &Transform), Without<RigidBody>>` — are the ingredients of the fresh parent frame documented [below](#children-a-fresh-parent-frame-computed-in-the-tick). Its first action each run is to stamp its own change tick into the resource:
 
 ```rust
 if let Some(mut sync_tick) = last_sync_tick {
@@ -375,7 +377,13 @@ For entities with a parent, writing Jolt's *world* coordinates into a *local* `T
 
 ```rust
 let parent_affine = child_of.and_then(|c| {
-    compute_world_affine(c.parent(), &parent_bodies, &plain_hierarchy, &physics_world)
+    compute_world_affine(
+        c.parent(),
+        &parent_bodies,
+        &body_globals,
+        &plain_hierarchy,
+        &physics_world,
+    )
 });
 if let Some(parent_affine) = parent_affine {
     let world_affine = Affine3A::from_rotation_translation(world_rot, world_pos);
@@ -391,11 +399,12 @@ if let Some(parent_affine) = parent_affine {
 So the parent's world frame is computed fresh inside the tick, by the private helper `compute_world_affine`:
 
 - **A parent that is itself a physics body** (has `JoltBody` + `RigidBody`, any motion type — including static) contributes its pose straight from `physics_world.get_transform()`: the authoritative Jolt pose, already world-space. Any ancestor walk **stops at the first physics body** — nothing above it can change the result.
+- **That frame's scale comes from the ECS, not Jolt.** Jolt never sees ECS scale — spawn bakes it into colliders and child world offsets — so the frame is assembled `from_scale_rotation_translation`, with the scale read from the ancestor's `GlobalTransform` through `body_globals`. That read touches no other parameter of the system, so it cannot conflict, and its one-tick staleness only shows when scale itself is animated ([the scale rule](Coordinate-Systems-and-Hierarchies) has the full story).
 - **A plain (non-physics) parent** composes its local `Transform` up the ancestor chain (again stopping at the first physics body or the root), through the `plain_hierarchy` query introduced [above](#6-stage-5-sync_transforms-results-flow-back-up).
 
 That query's `Without<RigidBody>` filter is the whole trick. A system holding `&mut Transform` cannot also read `Transform` through another query — Bevy rejects the conflicting access — and the obvious tool, `TransformHelper`, panics at runtime with error B0001 here for exactly that reason: internally it queries `&Transform` on every entity in the world. The old stale-component read wasn't carelessness; `GlobalTransform` was the *only* conflict-free frame a single-pass `Transform` writer could get. Filtering the helper query `Without<RigidBody>` makes its reads disjoint from the mutation by construction — physics entities are exactly the entities it skips — so a fresh frame needs no `ParamSet` and no system split.
 
-The scale component is still discarded (`_`): physics shapes had scale [baked in at spawn](bolt-bevy-Components), and re-deriving a local scale here would fight with the way Bevy propagates it. The hierarchy tests pin this end-to-end: `test_child_entity_spawns_at_world_coordinates` and `test_child_entity_dynamic_sync_transforms` cover the static cases, and `test_child_of_moving_parent_holds_world_position` pins the fresh-frame fix itself — a force-free dynamic child of a drifting parent holds its world position to within a millimeter ([Tier 3 table](Testing-Strategy)).
+Note what the decomposition reads — `let (_, local_rotation, local_translation)`: the *child's own* scale component is discarded. Sync writes only translation and rotation; the child's local scale stays whatever the user set (and physics shapes had scale [baked in at spawn](bolt-bevy-Components) anyway). The *parent's* scale is a different story — that one rides in the frame itself, via the `body_globals` read [above](#children-a-fresh-parent-frame-computed-in-the-tick). The hierarchy tests pin this end-to-end: `test_child_entity_spawns_at_world_coordinates` and `test_child_entity_dynamic_sync_transforms` cover the plain-parent cases, `test_child_of_moving_parent_holds_world_position` pins the fresh-frame fix itself — a force-free dynamic child of a drifting parent holds its world position to within a millimeter — and the scaled, rotated, and moving-plain variants (`test_child_of_scaled_parent_holds_world_position`, `test_child_of_rotated_static_parent_holds_world_position`, `test_child_of_rotated_moving_parent_holds_world_position`, `test_child_of_moving_plain_parent_holds_world_position`) cover the frame shapes the formula has to survive ([Tier 3 table](Testing-Strategy)).
 
 ### Velocity write-back: `bypass_change_detection`
 

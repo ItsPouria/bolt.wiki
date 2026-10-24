@@ -106,7 +106,7 @@ pub fn spawn_physics_bodies(
         ),
         Or<(Changed<RigidBody>, Changed<Collider>)>,
     >,
-    transform_helper: bevy::transform::helper::TransformHelper,
+    transform_helper: TransformHelper,
     mut physics_world: ResMut<PhysicsWorld>,
 ) {
     for (
@@ -135,6 +135,8 @@ pub fn spawn_physics_bodies(
 
         let lin_vel = linear_velocity.map(|v| **v).unwrap_or(fallback_lin_vel);
         let ang_vel = angular_velocity.map(|v| **v).unwrap_or(fallback_ang_vel);
+        // `#[require]` guarantees presence on spawned bodies; the fallback
+        // mirrors the components' Jolt-faithful default of 0.05.
         let lin_damp = linear_damping.map(|d| **d).unwrap_or(0.05);
         let ang_damp = angular_damping.map(|d| **d).unwrap_or(0.05);
 
@@ -193,6 +195,8 @@ pub fn spawn_physics_bodies(
 
 The world-space `position`/`rotation` go straight into the [`BodySpawnRequest`](bolt-bevy-Wrapper-and-Plugin) that wraps the core's [`BodySpawn`](bolt-core-World) parameter object; the global `scale` is multiplied into the collider dimensions by `Collider::to_spec`. `bolt-core` never sees a transform, only final baked geometry.
 
+**When does that world pose lock in?** At spawn-processing time. The system captures the world transform exactly as the hierarchy stands when it first processes the entity — so user code scheduled *before* `PhysicsSet::Spawn` that moves a parent on that very first tick bakes the already-moved frame into the child's authoritative pose. Physics then holds that pose and the ECS tracks it exactly, forever: a one-tick-earlier *initial condition*, not lag or drift — nothing teleports later. To pin a child at its authored world coordinates, let the spawn happen before the moving script attaches (Bolt's own [plain-parent test](Testing-Strategy) warms the simulation up 200 ms first, since a manual test clock's first update can run zero fixed ticks).
+
 ---
 
 ### Phase 2: Synchronizing Transforms Back to Bevy (`sync_transforms`)
@@ -217,6 +221,11 @@ pub fn sync_transforms(
     // directly — fresher than any ECS read, and it touches no `Transform`,
     // so it cannot conflict with the `&mut Transform` above.
     parent_bodies: Query<&JoltBody, With<RigidBody>>,
+    // Physics bodies' ECS scale (Jolt never sees it; spawn bakes it into
+    // colliders). GlobalTransform is untouched by every other param, so
+    // this read cannot conflict — it exists to keep scaled parents' frames
+    // invertible, matching what propagation will compose with later.
+    body_globals: Query<&GlobalTransform, With<RigidBody>>,
     // Non-physics ancestors only. `Without<RigidBody>` keeps this query's
     // `&Transform` reads disjoint from the `&mut Transform` above by
     // construction — a fresh parent frame without a B0001 borrow conflict
@@ -259,7 +268,13 @@ pub fn sync_transforms(
             const ROT_EPSILON: f32 = 1e-5;
 
             let parent_affine = child_of.and_then(|c| {
-                compute_world_affine(c.parent(), &parent_bodies, &plain_hierarchy, &physics_world)
+                compute_world_affine(
+                    c.parent(),
+                    &parent_bodies,
+                    &body_globals,
+                    &plain_hierarchy,
+                    &physics_world,
+                )
             });
             if let Some(parent_affine) = parent_affine {
                 let world_affine = Affine3A::from_rotation_translation(world_rot, world_pos);
@@ -309,14 +324,22 @@ The parent affine itself comes from a private helper in the same file, `compute_
 fn compute_world_affine(
     entity: Entity,
     parent_bodies: &Query<&JoltBody, With<RigidBody>>,
+    body_globals: &Query<&GlobalTransform, With<RigidBody>>,
     plain_hierarchy: &Query<(Option<&ChildOf>, &Transform), Without<RigidBody>>,
     physics_world: &PhysicsWorld,
 ) -> Option<Affine3A> {
-    // Physics body: its Jolt pose *is* its world transform.
+    // Physics body: its Jolt pose *is* its world transform. Jolt never
+    // sees ECS scale (spawn bakes it into the collider), so the ancestor's
+    // GlobalTransform contributes the scale alone — reading that component
+    // is conflict-free (no other param touches GlobalTransform) and its
+    // one-tick staleness is at worst a transient for animating scale.
     if let Ok(body) = parent_bodies.get(entity) {
-        return physics_world
-            .get_transform(body.0)
-            .map(|(pos, rot)| Affine3A::from_rotation_translation(rot, pos));
+        let (pos, rot) = physics_world.get_transform(body.0)?;
+        let scale = body_globals
+            .get(entity)
+            .map(|global| global.scale())
+            .unwrap_or(Vec3::ONE);
+        return Some(Affine3A::from_scale_rotation_translation(scale, rot, pos));
     }
 
     // Plain entity: compose its local transform up the ancestor chain.
@@ -327,9 +350,14 @@ fn compute_world_affine(
     while let Some(entity) = ancestor {
         if let Ok(body) = parent_bodies.get(entity) {
             // A physics ancestor's Jolt pose is world-space: compose it in
-            // front and stop — nothing above it can change the result.
+            // front (with its ECS scale, as above) and stop — nothing above
+            // it can change the result.
             let (pos, rot) = physics_world.get_transform(body.0)?;
-            affine = Affine3A::from_rotation_translation(rot, pos) * affine;
+            let scale = body_globals
+                .get(entity)
+                .map(|global| global.scale())
+                .unwrap_or(Vec3::ONE);
+            affine = Affine3A::from_scale_rotation_translation(scale, rot, pos) * affine;
             break;
         }
 
@@ -343,6 +371,8 @@ fn compute_world_affine(
 ```
 
 The key property: $\mathbf{M}_{\text{parent}}^{\text{world}}$ in the formula above is never the parent's `GlobalTransform` component — propagation refreshes that only in `PostUpdate`, so inside `FixedUpdate` it lags a moving parent by one tick, and dividing it out dragged children along (the double-transformation bug's subtler cousin). Instead, a physics-body parent contributes its authoritative Jolt pose directly (already world-space, so the walk stops there), and plain non-physics parents compose their locals up a `Without<RigidBody>`-filtered query — fresh data, disjoint from the system's `&mut Transform`. Why the query must be shaped that way (a `TransformHelper` here panics with B0001) is on the [Systems page](bolt-bevy-Systems).
+
+**The scale rule: Jolt owns the pose, the ECS owns the scale.** Jolt never sees ECS scale — spawn bakes it into the collider geometry *and* into a child's world offset (a parent scaled `(2, 1, 1)` with a child at local `(2, 0, 0)` spawns that child at world offset `(4, 0, 0)`). A pose-only frame therefore isn't enough: the helper builds the physics-ancestor's frame with `Affine3A::from_scale_rotation_translation(scale, rot, pos)`, where `pos`/`rot` come from Jolt and the **scale comes from the ancestor's `GlobalTransform` alone**, read through a third query (`body_globals` in the listings above). That read is conflict-free — no other system parameter touches `GlobalTransform` — and its one-tick staleness only shows when scale itself is animated: a transient, versus what the scale-less frame caused. Without the scale term, sync divided the child's world pose by a scale-less frame and wrote local `4`, which propagation multiplied straight back to world `8` — the child's ECS position permanently parked at `(8, 10, 0)` while physics held `(4, 10, 0)`.
 
 Details worth noticing:
 
@@ -363,11 +393,23 @@ Bolt includes integration tests in `bolt-bevy/tests/physics_loop.rs` to guarante
    - Spawns a parent at `(10.0, 20.0, 30.0)` and a child at local `(0.0, 5.0, 0.0)`.
    - Asserts that Jolt receives the world coordinate `(10.0, 25.0, 30.0)`.
 2. **`test_child_entity_dynamic_sync_transforms`**:
-   - Spawns a dynamic child attached to a static parent.
+   - Spawns a dynamic child under a plain (non-physics) parent.
    - Lets gravity pull the child down.
    - Asserts that `sync_transforms` computes a negative local $Y$ offset relative to the parent, preventing double-transformation drift.
 3. **`test_child_of_moving_parent_holds_world_position`**:
    - Zero gravity; a dynamic parent drifts at 1 m/s; a force-free dynamic child spawns at world `(2, 10, 0)`.
    - Asserts the parent really moved (precondition: > 0.8 m in 1 s), then that the child's world position is still within 1 mm of spawn — a moving parent must not drag its children ([the fresh-parent-frame mechanism](bolt-bevy-Systems)).
+4. **`test_child_of_rotated_static_parent_holds_world_position`**:
+   - A static parent rotated +90° about Y points the child's local +X at world −Z, so the child spawns at `(0, 10, -2)`, not `(2, 10, 0)`.
+   - Asserts it stays there — the full rotation round-trip (spawn local → world → Jolt → sync's inverse affine → propagation → world).
+5. **`test_child_of_rotated_moving_parent_holds_world_position`**:
+   - The same rotated frame, but the parent drifts at 1 m/s so its frame *translates* every tick — unlike the static variant, whose epsilon always skips the write, this drives sync's inverse-affine **write** path through a rotation on every tick.
+   - Asserts the child still holds `(0, 10, -2)` to the millimeter.
+6. **`test_child_of_scaled_parent_holds_world_position`**:
+   - A parent with ECS scale `(2, 1, 1)`; the child spawns at the scale-baked world position `(4, 10, 0)`.
+   - Asserts the child holds `(4, 10, 0)` with local spelling exactly `2.0` — pinning the [scale rule](#-3-how-bolt-implements-this) above (pre-fix behavior parked the child at `(8, 10, 0)`).
+7. **`test_child_of_moving_plain_parent_holds_world_position`**:
+   - A **non-physics** parent moved by a script each tick (the plain-hierarchy branch of `compute_world_affine`); the child also crosses its 0.5 s sleep onset mid-run, exercising sleeping sync under a moving frame.
+   - Asserts the child's world position is held to 1 mm while only its local spelling grows — and the script attaches only after a 200 ms warm-up, per the [spawn-time locking note](#-3-how-bolt-implements-this) above.
 
 See [Testing Strategy](Testing-Strategy) for the full test tiers, and [Systems](bolt-bevy-Systems) for the pipeline these tests exercise.
