@@ -120,7 +120,7 @@ Three layers of the same stack: **Jolt** is the C++ physics engine; **joltc-sys*
 
 ### Kinematic body
 
-A body immune to forces and gravity, moved only by code (via velocity or teleport), that still pushes dynamic bodies around. See [Physics Concepts](Physics-Concepts) and [`RigidBody::Kinematic`](bolt-bevy-Components).
+A body immune to forces and gravity, moved only by code (velocity, teleport, or core's displacement-driven [`move_kinematic`](bolt-core-World)), that still pushes dynamic bodies around. See [Physics Concepts](Physics-Concepts) and [`RigidBody::Kinematic`](bolt-bevy-Components).
 
 ### `LastPhysicsSyncTick`
 

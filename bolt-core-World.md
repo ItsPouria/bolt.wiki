@@ -472,7 +472,7 @@ pub fn set_linear_velocity(&mut self, handle: BodyHandle, linear_velocity: Vec3)
 
 The template, always in this order:
 
-1. **`is_valid(handle)` & input finiteness/normalization check**: reject unknown/destroyed/stale handles, and reject non-finite inputs (`!val.is_finite()`, plus `!rotation.is_normalized()` for rotations) before touching FFI to prevent NaN poisoning or debug-build asserts from aborting or destabilizing Jolt. Queries return `None`/`false`; setters are silent no-ops; `destroy_body` returns `false`.
+1. **`is_valid(handle)` & input finiteness/normalization check**: reject unknown/destroyed/stale handles, and reject non-finite inputs (`!val.is_finite()`, plus `!rotation.is_normalized()` for rotations) before touching FFI to prevent NaN poisoning or debug-build asserts from aborting or destabilizing Jolt. Queries return `None`/`false`; setters are silent no-ops; `destroy_body` returns `false`. These silent refusals are the house style, and their observability — whether bolt-core should log them or return richer errors — is an open policy question tracked in [#12](https://github.com/ItsPouria/bolt/issues/12).
 2. **The `unsafe` FFI call**, with a SAFETY comment whose justification is always the same invariant: a slot that passes `is_valid` (full index + generation compare) holds a body that was created *and added* via `JPC_BodyInterface_CreateAndAddBody`, and `destroy_body` is the sole removal path — it resets the slot to `INVALID_BODY_ID` the moment it destroys. So "slot-table valid" implies "added," with no second check needed.
 
 That second step used to be two steps. Every method carried an `IsAdded` re-check between validation and FFI — a second engine-side confirmation left over from the era when the [`physics_system()` escape hatch](#8-raw-access-the-private-body_interface-helper-and-the-hatch-thats-gone) let safe code remove bodies behind the slot table's back. With the hatch gone from both crates, the pre-check was defense in depth with a per-call cost: an extra FFI round-trip on every body read and write on the hot path (bolt-bevy's `sync_transforms` calls several of these per active body per tick). It was removed across `is_active`, `get_transform`, the velocity getters and setters — the slot-table check is *sufficient*, by the two facts above, not merely tolerated — and the `destroy_body`/`Drop` `IsAdded` calls remain, where they guard a different thing: whether a `RemoveBody` is needed before the `DestroyBody`. (Note: `user_data` bypasses FFI entirely, returning `self.user_data[index]` lock-free in $\mathcal{O}(1)$).
@@ -491,11 +491,68 @@ The full method set:
 | `set_position_and_rotation` | `(&mut self, BodyHandle, Vec3, Quat)` | no-op on stale handle, non-finite pose, or unnormalized rotation (wakes the body: passes `JPC_ACTIVATION_ACTIVATE`) |
 | `set_linear_velocity` | `(&mut self, BodyHandle, Vec3)` | no-op on stale handle or non-finite vector |
 | `set_angular_velocity` | `(&mut self, BodyHandle, Vec3)` | no-op on stale handle or non-finite vector |
+| `move_kinematic` | `(&mut self, BodyHandle, Vec3, Quat, f32)` | no-op on stale handle, non-finite/unnormalized target, non-positive/non-finite `delta_time`, or a body that is not kinematic (motion type checked before the FFI call — see [below](#move_kinematic-displacement-driven-kinematic-motion)) |
 | `destroy_body` | `(&mut self, BodyHandle) -> bool` | `false` |
 
 The combined getter is the template with one twist — it marshals two `JPC_Vec3` out-pointers and fills both in a single `JPC_BodyInterface_GetLinearAndAngularVelocity` call, i.e. **one body-lock acquisition** instead of the two that back-to-back `get_linear_velocity` + `get_angular_velocity` would cost. Its callers are exactly the places that want both values anyway: bolt-bevy's `sync_transforms` velocity write-back and the velocity-continuous respawn in `spawn_physics_bodies` (both in [Systems](bolt-bevy-Systems)).
 
-`set_position_and_rotation` is a **teleport**: it moves the body instantly (no interpolation, no collision response for the transit) and forcefully wakes it, which is why bolt-bevy's [user-transform system](bolt-bevy-Systems) uses exactly this call when *you* move an entity.
+`set_position_and_rotation` is a **teleport**: it moves the body instantly (no interpolation, no collision response for the transit) and forcefully wakes it, which is why bolt-bevy's [user-transform system](bolt-bevy-Systems) uses exactly this call when *you* move an entity. Together with the velocity setters it completes a deliberate movement family, one method per way of thinking about motion: **teleport** (`set_position_and_rotation` — position-driven, any body), **velocity** (`set_linear_velocity`/`set_angular_velocity` — velocity-driven, any body), and **displacement** (`move_kinematic` — kinematics only, below).
+
+### `move_kinematic`: displacement-driven kinematic motion
+
+A kinematic platform is awkward to drive with either sibling. A teleport arrives instantly at zero velocity, so nothing riding the platform gets carried; hand-computing velocity values for `set_linear_velocity` makes your code the integrator. `move_kinematic` takes the third form of the question — *this target pose, over this much time* — and converts it into the velocity that answers it:
+
+```rust
+/// Moves a kinematic body toward a target pose over `delta_time` by
+/// setting its velocity internally (displacement / `delta_time`). The
+/// velocity **persists until re-issued** — issue this every fixed tick,
+/// or the body keeps its last velocity after reaching its target. The
+/// position lands on the next [`step`](Self::step).
+///
+/// Ignored (no FFI call) for: stale handles, non-finite target fields,
+/// non-positive or non-finite `delta_time` (Jolt divides by it), and any
+/// body that is not kinematic — static bodies hold a null
+/// motion-properties pointer, and Jolt's `MoveKinematic` does not guard
+/// this (a release-mode null dereference).
+pub fn move_kinematic(
+    &mut self,
+    handle: BodyHandle,
+    target_position: Vec3,
+    target_rotation: Quat,
+    delta_time: f32,
+) {
+    if !self.is_valid(handle)
+        || !target_position.is_finite()
+        || !target_rotation.is_finite()
+        || !target_rotation.is_normalized()
+        || !delta_time.is_finite()
+        || delta_time <= 0.0
+    {
+        return;
+    }
+
+    // SAFETY: body_id is valid and registered; the motion-type check
+    // below runs before the move, so the non-kinematic null-deref trap
+    // (statics hold no motion properties) is unreachable.
+    unsafe {
+        let body_interface = self.body_interface();
+        if joltc_sys::JPC_BodyInterface_GetMotionType(body_interface, handle.0.raw())
+            != joltc_sys::JPC_MOTION_TYPE_KINEMATIC
+        {
+            return;
+        }
+
+        // … marshal the target into JPC_Vec3/JPC_Quat, call
+        // JPC_BodyInterface_MoveKinematic(interface, handle, pos, rot, delta_time) …
+    }
+}
+```
+
+Three things deserve attention:
+
+- **The velocity persists until re-issued.** The doc comment's bolded line is the contract's sharpest edge: `MoveKinematic` sets velocity = displacement/`delta_time` inside Jolt, and nothing zeroes it when the body arrives. Issue the call every fixed tick, with the target recomputed, or the platform sails past its destination at its last speed. A unit test pins exactly this: after landing at the target, one more step *without* re-issuing carries the body twice as far.
+- **The position lands on the next [`step`](#9-step-and-set_gravity), not at call time.** Like the setters, the call only writes engine state; the body arrives when the simulation advances. The landing test asserts the body has not moved between the call and the step — the next `delta_time` of stepping is what delivers it (rotation included).
+- **The non-kinematic guard is not paranoia.** Verified against Jolt's source: static bodies carry a *null* motion-properties pointer, and `MoveKinematic` — unlike the setters — has no motion-type check of its own, so calling it on a static is a release-mode null dereference. The house guards check only inputs, but this refusal depends on engine state, so the wrapper asks Jolt for the body's motion type (`JPC_BodyInterface_GetMotionType`) and refuses anything that is not `JPC_MOTION_TYPE_KINEMATIC` before crossing the FFI — the one *refusal* guard in the file that must ask the engine rather than look at its arguments (destroy_body's `IsAdded` check is an engine query too, but it sequences the teardown instead of refusing), and the reason the `unsafe` block's SAFETY comment can call the trap "unreachable". Dynamic bodies are refused too — not because they would crash (their motion properties exist) but because displacement-driving is defined only for kinematics; a dynamic body's motion belongs to gravity and forces.
 
 ### `destroy_body`
 
@@ -649,7 +706,7 @@ The practical consequence: `PhysicsWorld` works as a `Res<PhysicsWorld>` / `ResM
 
 The world's test suite lives in two places, and the split is deliberate ([full story](Testing-Strategy)):
 
-- **In-crate unit tests** (bottom of `world.rs`) are *white-box*: they construct `BodyHandle` values directly through the private field, forging raw IDs to prove that invalid, unallocated, and **stale-generation** handles are rejected. The staleness test literally adds `1 << 23` to a destroyed body's raw ID, bumping the generation while keeping the index. A newer set of tripwires pins Jolt's *real* behavior where forging can't reach it: one spawns → destroys → spawns again to prove a **recycled slot** rejects its original handle; one demands **64 unique handles** from 64 spawns; one drops a world holding a **static, a kinematic, and a dynamic** body cleanly; and one clamps a **zero or negative substep count** to a single collision step instead of tripping a Jolt assert. The user-data test round-trips the payload through the public [`user_data`](#11-the-crud-methods) getter — and asserts `None` once the body is destroyed. The four `ray_cast` tests pin the query contract white-box style: among two stacked boxes the **closest** hit wins; a miss and a ray-too-short both return `None` (the direction's magnitude is the ray's maximum distance — one case deliberately casts a normalized direction, the classic 1-meter-ray gotcha); and non-finite or zero-length inputs are rejected as `None` before Jolt is touched. Note what those tests *don't* do: they never call [`step`](#9-step-and-set_gravity). Jolt's broadphase contains a body the moment it is added, so spawn-then-query is legal in the same breath. The [#8](https://github.com/ItsPouria/bolt/issues/8) damping tests extend the same white-box style to spawn validation: a **13-row truth table** for the `is_finite_and_non_negative` predicate (finiteness and sign, never magnitude — `-0.0` counts as zero, huge-but-finite damping is a user choice, `+inf` is what only the finiteness half catches), `None` rejections for **negative**, **NaN**, and **+inf** damping on either field at the `spawn_body` level, and one physics canary: two identically-launched bodies differing only in linear damping (Jolt's 0.05 vs 5.0) must decelerate at measurably different rates (ratio asserted at 0.25 against a physics reality of ~8%) — if the creation-settings write-through ever regressed to inheriting the default, both bodies would decay identically and the ratio would collapse toward 1. Unlike the raycast quartet, the canary does [`step`](#9-step-and-set_gravity) the world — half a simulated second, long enough for the decay gap to open. The [#7](https://github.com/ItsPouria/bolt/issues/7) construction-validation tests give [`new`](#7-new-construction) the same treatment: `test_zero_max_bodies_panics_readably`, `test_max_bodies_above_jolts_limit_panics_readably`, and `test_invalid_num_threads_panics_readably` pin the readable panic messages via `should_panic(expected)` — covering the inputs that previously aborted or misconfigured Jolt — while `test_one_max_bodies_is_the_legal_floor` proves the floor is usable, not merely accepted: a `max_bodies: 1` world spawns a body into its single slot and reads it back through the handle.
+- **In-crate unit tests** (bottom of `world.rs`) are *white-box*: they construct `BodyHandle` values directly through the private field, forging raw IDs to prove that invalid, unallocated, and **stale-generation** handles are rejected. The staleness test literally adds `1 << 23` to a destroyed body's raw ID, bumping the generation while keeping the index. A newer set of tripwires pins Jolt's *real* behavior where forging can't reach it: one spawns → destroys → spawns again to prove a **recycled slot** rejects its original handle; one demands **64 unique handles** from 64 spawns; one drops a world holding a **static, a kinematic, and a dynamic** body cleanly; and one clamps a **zero or negative substep count** to a single collision step instead of tripping a Jolt assert. The user-data test round-trips the payload through the public [`user_data`](#11-the-crud-methods) getter — and asserts `None` once the body is destroyed. The four `ray_cast` tests pin the query contract white-box style: among two stacked boxes the **closest** hit wins; a miss and a ray-too-short both return `None` (the direction's magnitude is the ray's maximum distance — one case deliberately casts a normalized direction, the classic 1-meter-ray gotcha); and non-finite or zero-length inputs are rejected as `None` before Jolt is touched. Note what those tests *don't* do: they never call [`step`](#9-step-and-set_gravity). Jolt's broadphase contains a body the moment it is added, so spawn-then-query is legal in the same breath. The [#8](https://github.com/ItsPouria/bolt/issues/8) damping tests extend the same white-box style to spawn validation: a **13-row truth table** for the `is_finite_and_non_negative` predicate (finiteness and sign, never magnitude — `-0.0` counts as zero, huge-but-finite damping is a user choice, `+inf` is what only the finiteness half catches), `None` rejections for **negative**, **NaN**, and **+inf** damping on either field at the `spawn_body` level, and one physics canary: two identically-launched bodies differing only in linear damping (Jolt's 0.05 vs 5.0) must decelerate at measurably different rates (ratio asserted at 0.25 against a physics reality of ~8%) — if the creation-settings write-through ever regressed to inheriting the default, both bodies would decay identically and the ratio would collapse toward 1. Unlike the raycast quartet, the canary does [`step`](#9-step-and-set_gravity) the world — half a simulated second, long enough for the decay gap to open. The [#7](https://github.com/ItsPouria/bolt/issues/7) construction-validation tests give [`new`](#7-new-construction) the same treatment: `test_zero_max_bodies_panics_readably`, `test_max_bodies_above_jolts_limit_panics_readably`, and `test_invalid_num_threads_panics_readably` pin the readable panic messages via `should_panic(expected)` — covering the inputs that previously aborted or misconfigured Jolt — while `test_one_max_bodies_is_the_legal_floor` proves the floor is usable, not merely accepted: a `max_bodies: 1` world spawns a body into its single slot and reads it back through the handle. The three `move_kinematic` tests extend the tier to the displacement-driven channel: `test_move_kinematic_lands_on_next_step` pins the not-a-teleport contract — the body is still at its origin after the call — plus the landing itself, one step of exactly `delta_time` arriving at the target pose, rotation included; `test_move_kinematic_refuses_non_kinematic_and_invalid_inputs` feeds the method a **static** body (the null-motion-properties trap Jolt's own `MoveKinematic` does not guard: the refusal must happen before the FFI call, or the process dies), a **dynamic** body, zero/negative/NaN `delta_time`, non-finite targets, and finally a stale handle, asserting every refusal leaves the body exactly where it was; and `test_move_kinematic_velocity_persists_until_reissued` is the persistence canary: after landing at the target, a second step *without re-issuing* carries the body twice as far — the exact behavior that forces every caller (the ECS layer included, once it wires this method) to issue the move every fixed tick.
 - **`bolt-core/tests/handles.rs`** is a separate crate that can *only* use the public API. It proves the contract from the outside: handles stay valid while their body lives, go dead after destroy, double-destroy reports `false`, `user_data` round-trips through the public API, a world at capacity reports `None` for the spawn rather than panicking, and cross-world handles never corrupt memory.
 
 ---

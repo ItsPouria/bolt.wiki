@@ -47,7 +47,7 @@ Every body is exactly one of these, chosen by the [`RigidBody`](bolt-bevy-Compon
 
 The mental model: a **dynamic** body is a puppet of the simulation; a **static** body is part of the scenery; a **kinematic** body is animated by your code *but still participates in collisions*; it will shove dynamic bodies out of the way, which is why elevators and moving platforms are kinematic rather than just "a `Transform` animated in `Update`" (that would clip through everything).
 
-Kinematics ignore gravity completely: [the test `test_kinematic_body_defies_gravity`](Testing-Strategy) spawns one at Y=10 and asserts it's *still exactly there* a simulated second later. You drive kinematics by writing [`LinearVelocity`](bolt-bevy-Components) (change detection carries it into Jolt), or by teleporting via the `Transform`.
+Kinematics ignore gravity completely: [the test `test_kinematic_body_defies_gravity`](Testing-Strategy) spawns one at Y=10 and asserts it's *still exactly there* a simulated second later. You drive kinematics by writing [`LinearVelocity`](bolt-bevy-Components) (change detection carries it into Jolt), or by teleporting via the `Transform`. At the core level there is also a third door — [`move_kinematic`](bolt-core-World), which converts *target pose over a time interval* into an internally-set velocity — but bolt-bevy does not expose it yet: wiring it up as the engine for `Transform`-driven platforms is future work ([#4](https://github.com/ItsPouria/bolt/issues/4)).
 
 At the FFI level ([spawn_body](bolt-core-World)), the `BodyType` enum maps to Jolt's `JPC_MOTION_TYPE_{DYNAMIC,STATIC,KINEMATIC}`; motion type is baked into the body at creation and can't be changed without respawning.
 
