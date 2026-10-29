@@ -120,7 +120,7 @@ Three layers of the same stack: **Jolt** is the C++ physics engine; **joltc-sys*
 
 ### Kinematic body
 
-A body immune to forces and gravity, moved only by code (velocity, teleport, or core's displacement-driven [`move_kinematic`](bolt-core-World)), that still pushes dynamic bodies around. See [Physics Concepts](Physics-Concepts) and [`RigidBody::Kinematic`](bolt-bevy-Components).
+A body immune to forces and gravity, moved only by code — velocity writes, `Transform` edits (claimed by the [`TransformDriven`](bolt-bevy-Components) marker and answered per tick with core's displacement-driven [`move_kinematic`](bolt-core-World)), or an outright teleport — that still pushes dynamic bodies around. See [Physics Concepts](Physics-Concepts) and [`RigidBody::Kinematic`](bolt-bevy-Components).
 
 ### `LastPhysicsSyncTick`
 
@@ -140,7 +140,7 @@ A std wrapper that suppresses a value's automatic destructor, making *you* respo
 
 ### Marker component
 
-A component with no data whose presence/absence is the signal (e.g. [`StaticMarker`](bolt-bevy-Components), [`ContinuousCollision`](bolt-bevy-Components)). *Why:* archetype-level filtering makes "is the marker there?" essentially free.
+A component with no data whose presence/absence is the signal (e.g. [`StaticMarker`](bolt-bevy-Components), [`ContinuousCollision`](bolt-bevy-Components), [`TransformDriven`](bolt-bevy-Components)). *Why:* archetype-level filtering makes "is the marker there?" essentially free.
 
 ### Mirror type
 

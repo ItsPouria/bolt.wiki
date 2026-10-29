@@ -163,6 +163,10 @@ pub fn spawn_physics_bodies(
                 }
                 let mut entity_cmds = commands.entity(entity);
                 entity_cmds.insert(JoltBody(id));
+                // A respawn is a fresh body: a marker from the previous one
+                // must not survive (e.g. a kinematic switched to dynamic
+                // would keep a stale TransformDriven the move refuses anyway).
+                entity_cmds.remove::<TransformDriven>();
                 if *rigidbody == RigidBody::Static {
                     entity_cmds.insert(StaticMarker);
                 } else {
@@ -184,9 +188,13 @@ pub fn spawn_physics_bodies(
                     "Failed to spawn physics body for entity {:?}; removing RigidBody and Collider",
                     entity
                 );
-                commands
-                    .entity(entity)
-                    .remove::<(RigidBody, Collider, JoltBody, StaticMarker)>();
+                commands.entity(entity).remove::<(
+                    RigidBody,
+                    Collider,
+                    JoltBody,
+                    StaticMarker,
+                    TransformDriven,
+                )>();
             }
         }
     }
@@ -212,10 +220,12 @@ pub fn sync_transforms(
             &mut Transform,
             Option<&ChildOf>,
             &JoltBody,
+            &RigidBody,
             Option<&mut LinearVelocity>,
             Option<&mut AngularVelocity>,
+            Option<&TransformDriven>,
         ),
-        (With<RigidBody>, Without<StaticMarker>),
+        Without<StaticMarker>,
     >,
     // Parents that are physics bodies: their world pose comes from Jolt
     // directly — fresher than any ECS read, and it touches no `Transform`,
@@ -239,7 +249,9 @@ pub fn sync_transforms(
         sync_tick.0 = Some(system_change_tick.this_run());
     }
 
-    for (mut transform, child_of, body, mut lin_vel, mut ang_vel) in query.iter_mut() {
+    for (mut transform, child_of, body, rigidbody, mut lin_vel, mut ang_vel, transform_driven) in
+        query.iter_mut()
+    {
         let active = physics_world.is_active(body.0);
 
         if !active {
@@ -263,7 +275,27 @@ pub fn sync_transforms(
         // local re-expression must continue or the ECS mirror drifts along
         // with the parent (#4). Stale handles return None and skip all of
         // this; a sleeping root body compares equal and writes nothing.
-        if let Some((world_pos, world_rot)) = physics_world.get_transform(body.0) {
+        //
+        // EXCEPT Transform-driven kinematics: their local Transform is
+        // user-authoritative (the drive's target is parent frame × local),
+        // and mirroring the Jolt pose back into it would launder the
+        // parent's motion out of the target — the drive would chase its
+        // own tail and hold the status-quo world pose instead of tracking
+        // the parent frame. Velocities still mirror; the drive lands the
+        // body at parent × local within a sub-step (the target is computed
+        // from the parent's pre-step pose, so a fast parent shows one
+        // sub-step of lag — v·dt), and propagation renders from the same
+        // frame, so the ECS view is exact.
+        // Kinematic-gated: a hand-inserted marker on a dynamic body must
+        // not freeze its ECS mirror (the drive refuses non-kinematics, so
+        // nothing would ever write the local) — the invariant "marker
+        // present ⇒ the drive is actually driving" holds only for
+        // kinematics, so only they get the mirror skip.
+        let transform_driven_kinematic =
+            transform_driven.is_some() && *rigidbody == RigidBody::Kinematic;
+        if !transform_driven_kinematic
+            && let Some((world_pos, world_rot)) = physics_world.get_transform(body.0)
+        {
             const POS_EPSILON_SQ: f32 = 1e-6;
             const ROT_EPSILON: f32 = 1e-5;
 
@@ -296,20 +328,23 @@ pub fn sync_transforms(
                     transform.rotation = world_rot;
                 }
             }
+        }
 
-            if active && (lin_vel.is_some() || ang_vel.is_some()) {
-                if let Some((jolt_lin_vel, jolt_ang_vel)) =
-                    physics_world.get_linear_and_angular_velocity(body.0)
-                {
-                    if let Some(mut velocity) = lin_vel {
-                        if velocity.0 != jolt_lin_vel {
-                            velocity.bypass_change_detection().0 = jolt_lin_vel;
-                        }
+        // Velocity mirroring runs for marked kinematics too (it cannot
+        // launder intent — it writes the velocity components, not the
+        // Transform): the stop test reads the drive's decay through it.
+        if active && (lin_vel.is_some() || ang_vel.is_some()) {
+            if let Some((jolt_lin_vel, jolt_ang_vel)) =
+                physics_world.get_linear_and_angular_velocity(body.0)
+            {
+                if let Some(mut velocity) = lin_vel {
+                    if velocity.0 != jolt_lin_vel {
+                        velocity.bypass_change_detection().0 = jolt_lin_vel;
                     }
-                    if let Some(mut velocity) = ang_vel {
-                        if velocity.0 != jolt_ang_vel {
-                            velocity.bypass_change_detection().0 = jolt_ang_vel;
-                        }
+                }
+                if let Some(mut velocity) = ang_vel {
+                    if velocity.0 != jolt_ang_vel {
+                        velocity.bypass_change_detection().0 = jolt_ang_vel;
                     }
                 }
             }
@@ -370,7 +405,9 @@ fn compute_world_affine(
 }
 ```
 
-The key property: $\mathbf{M}_{\text{parent}}^{\text{world}}$ in the formula above is never the parent's `GlobalTransform` component — propagation refreshes that only in `PostUpdate`, so inside `FixedUpdate` it lags a moving parent by one tick, and dividing it out dragged children along (the double-transformation bug's subtler cousin). Instead, a physics-body parent contributes its authoritative Jolt pose directly (already world-space, so the walk stops there), and plain non-physics parents compose their locals up a `Without<RigidBody>`-filtered query — fresh data, disjoint from the system's `&mut Transform`. Why the query must be shaped that way (a `TransformHelper` here panics with B0001) is on the [Systems page](bolt-bevy-Systems).
+The key property: $\mathbf{M}_{\text{parent}}^{\text{world}}$ in the formula above is never the parent's `GlobalTransform` component — propagation refreshes that only in `PostUpdate`, so inside `FixedUpdate` it lags a moving parent by one tick, and dividing it out dragged children along (the double-transformation bug's subtler cousin). Instead, a physics-body parent contributes its authoritative Jolt pose directly (already world-space, so the walk stops there), and plain non-physics parents compose their locals up a `Without<RigidBody>`-filtered query — fresh data, disjoint from the system's `&mut Transform`. Why the query must be shaped that way (a `TransformHelper` here panics with B0001) is on the [Systems page](bolt-bevy-Systems). The helper has since grown a second caller: `move_transform_driven_kinematics` composes the same parent frame in the *forward* direction — parent affine × local affine, no inverse — to aim a Transform-driven kinematic at its ECS-derived target ([the ownership story](bolt-bevy-Systems)).
+
+One body class is exempt from the whole round trip: a `TransformDriven` kinematic. The inverse-affine re-expression above derives a child's local spelling *from the Jolt pose* — but for a marked kinematic, the local **is** the input (the drive's target is parent frame × local), so sync deliberately skips the mirror and leaves it user-authored. The skip is gated on the body actually being a kinematic (`marker present && RigidBody::Kinematic`), not on the marker alone: the drive refuses non-kinematics, so a hand-inserted marker on a dynamic body would otherwise freeze its ECS mirror while gravity kept moving Jolt — only kinematics get the user-authoritative local. The failure mode without the skip is the formula eating itself: for a parented marked kinematic holding a fixed world pose, the mirror-write stored `local.x = −parent.x`, and the next tick's target came out as `parent.x + (−parent.x) = 0` — the drive preserving the status quo instead of tracking the parent frame (found by `test_transform_driven_kinematic_tracks_a_moving_parent_frame`, [below](#-4-automated-verification--testing) and on the [Systems page](bolt-bevy-Systems)). Propagation still renders the truth either way, because the drive lands the body at parent × local.
 
 **The scale rule: Jolt owns the pose, the ECS owns the scale.** Jolt never sees ECS scale — spawn bakes it into the collider geometry *and* into a child's world offset (a parent scaled `(2, 1, 1)` with a child at local `(2, 0, 0)` spawns that child at world offset `(4, 0, 0)`). A pose-only frame therefore isn't enough: the helper builds the physics-ancestor's frame with `Affine3A::from_scale_rotation_translation(scale, rot, pos)`, where `pos`/`rot` come from Jolt and the **scale comes from the ancestor's `GlobalTransform` alone**, read through a third query (`body_globals` in the listings above). That read is conflict-free — no other system parameter touches `GlobalTransform` — and its one-tick staleness only shows when scale itself is animated: a transient, versus what the scale-less frame caused. Without the scale term, sync divided the child's world pose by a scale-less frame and wrote local `4`, which propagation multiplied straight back to world `8` — the child's ECS position permanently parked at `(8, 10, 0)` while physics held `(4, 10, 0)`.
 
@@ -379,7 +416,7 @@ Details worth noticing:
 - `body.0` is the entity's opaque [`BodyHandle`](bolt-core-World) (inside the `JoltBody` component); the world validates it on every call, so a despawned entity's handle returns `None` rather than touching a recycled body.
 - Statics are excluded by `Without<StaticMarker>`: their transforms never sync, so user repositioning of scenery isn't clobbered.
 - The tick stamp into `LastPhysicsSyncTick` at the top is what lets [`apply_user_transforms`](bolt-bevy-Systems) recognize these writes as engine output rather than user teleports.
-- The `is_active` gate: a sleeping body's ground truth is "not moving," so its velocity mirroring stops — components zeroed, change-detection bypassed so the zeroing doesn't echo back into Jolt. Its *transform* sync continues: the pose is fixed, but the parent's frame may be moving, and the local spelling must keep up.
+- The `is_active` gate: a sleeping body's ground truth is "not moving," so its velocity mirroring stops — components zeroed, change-detection bypassed so the zeroing doesn't echo back into Jolt. Its *transform* sync continues: the pose is fixed, but the parent's frame may be moving, and the local spelling must keep up. (A `TransformDriven` kinematic is the one exception to the transform half: its local is user-authored and skipped entirely, [above](#-3-how-bolt-implements-this).)
 - The write-back skips sub-epsilon changes, so resting (awake-but-still) and sleeping bodies don't generate change-detection noise every tick.
 - The velocity write-back reads both components through one combined `get_linear_and_angular_velocity` call — a single body-lock acquisition — and uses `bypass_change_detection()` so physics-produced velocities don't masquerade as user edits ([full pipeline](bolt-bevy-Systems)).
 
@@ -411,5 +448,8 @@ Bolt includes integration tests in `bolt-bevy/tests/physics_loop.rs` to guarante
 7. **`test_child_of_moving_plain_parent_holds_world_position`**:
    - A **non-physics** parent moved by a script each tick (the plain-hierarchy branch of `compute_world_affine`); the child also crosses its 0.5 s sleep onset mid-run, exercising sleeping sync under a moving frame.
    - Asserts the child's world position is held to 1 mm while only its local spelling grows — and the script attaches only after a 200 ms warm-up, per the [spawn-time locking note](#-3-how-bolt-implements-this) above.
+8. **`test_transform_driven_kinematic_tracks_a_moving_parent_frame`**:
+   - A dynamic parent drifts at 1 m/s on the velocity path; its kinematic child, parented 2 m off (deliberately no contact), rises via local `Transform` edits at 0.5 m/s — the forward-composition direction of `compute_world_affine`, exercised end to end.
+   - Asserts the child's world x tracks the parent's *current* x within 2 cm while it rises — its entire world motion is the composed target frame, parent × local. The gate is generous on purpose: the correct (Jolt-fresh) frame is sub-millimeter, a `GlobalTransform`-derived frame would lag a full update (~100 mm of parent drift at this test's 100 ms manual batches — the gate is coupled to that pacing and would need tightening under real-time ~16 ms frames), and the pre-fix behavior — sync mirroring the Jolt pose back into the local, laundering the parent's motion out of the target ([above](#-3-how-bolt-implements-this)) — neither rises nor tracks.
 
 See [Testing Strategy](Testing-Strategy) for the full test tiers, and [Systems](bolt-bevy-Systems) for the pipeline these tests exercise.

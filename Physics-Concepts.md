@@ -42,12 +42,12 @@ Every body is exactly one of these, chosen by the [`RigidBody`](bolt-bevy-Compon
 | Pushed by collisions | ✅ | ❌ | ❌ |
 | **Pushes other bodies** | ✅ | ✅ | ✅ |
 | Infinite mass | ❌ | ✅ | ❌ (effectively, while driven) |
-| Moved by | the simulation | never | **your code** (velocity/teleport) |
+| Moved by | the simulation | never | **your code** (velocity, `Transform` edits, teleport) |
 | Typical use | crates, debris, the player | terrain, floors, walls | elevators, moving platforms, doors |
 
 The mental model: a **dynamic** body is a puppet of the simulation; a **static** body is part of the scenery; a **kinematic** body is animated by your code *but still participates in collisions*; it will shove dynamic bodies out of the way, which is why elevators and moving platforms are kinematic rather than just "a `Transform` animated in `Update`" (that would clip through everything).
 
-Kinematics ignore gravity completely: [the test `test_kinematic_body_defies_gravity`](Testing-Strategy) spawns one at Y=10 and asserts it's *still exactly there* a simulated second later. You drive kinematics by writing [`LinearVelocity`](bolt-bevy-Components) (change detection carries it into Jolt), or by teleporting via the `Transform`. At the core level there is also a third door — [`move_kinematic`](bolt-core-World), which converts *target pose over a time interval* into an internally-set velocity — but bolt-bevy does not expose it yet: wiring it up as the engine for `Transform`-driven platforms is future work ([#4](https://github.com/ItsPouria/bolt/issues/4)).
+Kinematics ignore gravity completely: [the test `test_kinematic_body_defies_gravity`](Testing-Strategy) spawns one at Y=10 and asserts it's *still exactly there* a simulated second later. All three doors of the movement family now work from Bevy. You drive kinematics by writing [`LinearVelocity`](bolt-bevy-Components) (change detection carries it into Jolt), or by editing the `Transform` — which a kinematic no longer answers with a teleport but by claiming the [`TransformDriven`](bolt-bevy-Components) marker, handing the edit to the new [`move_transform_driven_kinematics`](bolt-bevy-Systems) system, which issues core's third door — [`move_kinematic`](bolt-core-World), *target pose over a time interval* → internally-set velocity — toward the ECS-derived pose every fixed tick. While the marker is held, the body's local `Transform` is user-authoritative: sync stops mirroring the physics pose into it, and the drive reads your intent directly. That's the difference between a platform that shoves riders by depenetration and one that actually carries them by friction; the ownership rules, the birth-tick discriminator, and why an edit lands on the same tick you make it (Bevy's auto sync point on the drive's ordering edge — not a one-tick marker chain) are on the [Systems page](bolt-bevy-Systems). The teleport itself remains reserved for dynamic and static bodies.
 
 At the FFI level ([spawn_body](bolt-core-World)), the `BodyType` enum maps to Jolt's `JPC_MOTION_TYPE_{DYNAMIC,STATIC,KINEMATIC}`; motion type is baked into the body at creation and can't be changed without respawning.
 
@@ -98,7 +98,7 @@ commands.spawn((
 ));
 ```
 
-Rules of thumb: CCD only matters for **dynamic** bodies (statics never move; kinematics are teleported by code and Bolt [silently downgrades](bolt-core-World) CCD for them), and it's read **once at spawn**. Enable it for projectiles and anything moving faster than a fraction of its own diameter per frame.
+Rules of thumb: CCD only matters for **dynamic** bodies (statics never move; kinematics are moved only by code and Bolt [silently downgrades](bolt-core-World) CCD for them), and it's read **once at spawn**. Enable it for projectiles and anything moving faster than a fraction of its own diameter per frame.
 
 ---
 
@@ -121,7 +121,7 @@ Three interactions worth knowing:
 
 - **Teleporting wakes.** [`set_position_and_rotation`](bolt-core-World) passes `JPC_ACTIVATION_ACTIVATE`; a teleported body is force-awake (otherwise it might "move" while asleep and never re-collide).
 - **Layer filters are why sleeping is safe**: a sleeping body still sits in the broadphase tree, so an awake body moving into its space wakes it. Sleep is an optimization of *work*, not an exclusion from *collision*.
-- **In Bolt, a sleeping body's ECS mirror keeps updating.** `sync_transforms` keeps re-expressing a sleeping body's `Transform` every tick even though its Jolt pose is fixed — its *parent's* frame may be moving, and the local coordinates have to keep up. Only velocity mirroring stops when a body sleeps (the components read zero). The mechanics are on the [Systems page](bolt-bevy-Systems).
+- **In Bolt, a sleeping body's ECS mirror keeps updating.** `sync_transforms` keeps re-expressing a sleeping body's `Transform` every tick even though its Jolt pose is fixed — its *parent's* frame may be moving, and the local coordinates have to keep up. Only velocity mirroring stops when a body sleeps (the components read zero). One exception: a `TransformDriven` kinematic's local `Transform` is user-authored, so sync skips the re-expression for it entirely (the [single-writer rule](bolt-bevy-Systems)). The mechanics are on the [Systems page](bolt-bevy-Systems).
 
 ---
 

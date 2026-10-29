@@ -45,7 +45,7 @@ Putting it in `WorldConfig` would bake a per-tick policy into a startup-time str
 
 ### `spawn_body`: the one method that translates
 
-Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `get_transform`, `get_linear_and_angular_velocity`, `get/set_linear_velocity`, `get/set_angular_velocity`, `user_data`, `ray_cast`, `destroy_body`; each just calls `self.0.same_method(...)`). Only `spawn_body` does real work, because it's the only place Bevy data exists:
+Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `move_kinematic`, `get_transform`, `get_linear_and_angular_velocity`, `get/set_linear_velocity`, `get/set_angular_velocity`, `user_data`, `ray_cast`, `destroy_body`; each just calls `self.0.same_method(...)`). Only `spawn_body` does real work, because it's the only place Bevy data exists:
 
 ```rust
 pub fn spawn_body(&mut self, request: BodySpawnRequest<'_>) -> Option<BodyHandle>
@@ -154,7 +154,7 @@ app.init_resource::<crate::systems::LastPhysicsSyncTick>();
 
 `init_resource` constructs via `FromWorld`, which is why `Gravity` is initialized *before* `PhysicsWorld`: `PhysicsWorld`'s [`FromWorld`](#fromworld-construction-with-a-config) impl applies the gravity resource it finds at construction, and that lookup only succeeds if `Gravity` already exists — whether it's the plugin's default (−9.81 on Y) or one you inserted before adding the plugin (a supported pattern; yours wins, same as with `PhysicsConfig`). The third line initializes `LastPhysicsSyncTick`, the bookkeeping resource `sync_transforms` stamps and `apply_user_transforms` reads to tell engine transform writes from user teleports ([how it works](bolt-bevy-Systems)).
 
-**3. Register reflected types**: `RigidBody`, `Collider`, `LinearVelocity`, `AngularVelocity`, `LinearDamping`, `AngularDamping`, `StaticMarker`, `ContinuousCollision`, `PhysicsConfig`, `Gravity`. This is the runtime half of the `#[reflect(Component)]` / `#[reflect(Resource)]` attributes on those types ([why reflection matters](bolt-bevy-Components)). The only component omitted is `JoltBody`, which wraps an opaque runtime handle (`BodyHandle`) created at spawn rather than serialized scene data.
+**3. Register reflected types**: `RigidBody`, `Collider`, `LinearVelocity`, `AngularVelocity`, `LinearDamping`, `AngularDamping`, `StaticMarker`, `ContinuousCollision`, `TransformDriven`, `PhysicsConfig`, `Gravity`. This is the runtime half of the `#[reflect(Component)]` / `#[reflect(Resource)]` attributes on those types ([why reflection matters](bolt-bevy-Components)) — `TransformDriven` gained its `Reflect` derive and registration when it took on the user-authoritative-local contract, matching its sibling markers ([the marker](bolt-bevy-Components)). The only component omitted is `JoltBody`, which wraps an opaque runtime handle (`BodyHandle`) created at spawn rather than serialized scene data.
 
 **4. Chain the pipeline.**
 
@@ -196,6 +196,9 @@ apply_velocities.in_set(crate::systems::PhysicsSet::ApplyVelocities),
 crate::systems::apply_user_transforms
     .in_set(crate::systems::PhysicsSet::ApplyVelocities)
     .after(apply_velocities),
+crate::systems::move_transform_driven_kinematics
+    .in_set(crate::systems::PhysicsSet::ApplyVelocities)
+    .after(crate::systems::apply_user_transforms),
 apply_gravity.in_set(crate::systems::PhysicsSet::ApplyGravity),
 step_physics.in_set(crate::systems::PhysicsSet::Step),
 sync_transforms.in_set(crate::systems::PhysicsSet::SyncTransforms),

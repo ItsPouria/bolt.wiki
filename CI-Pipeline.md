@@ -152,4 +152,4 @@ What ASan *is*, why a soundness-first FFI crate needs it, the verification chain
 
 - [Testing Strategy](Testing-Strategy): the tiers `test` runs, and the full AddressSanitizer story — what it detects, why Bolt's FFI makes it matter, and how instrumentation was verified.
 - [Architecture](Architecture): the two-crate boundary `dep-guard` enforces permanently.
-- The [README's testing guide](https://github.com/ItsPouria/bolt#-testing-development-guide): local equivalents of every command on this page.
+- The [README's testing guide](https://github.com/ItsPouria/bolt#-testing--development-guide): local equivalents of every command on this page.

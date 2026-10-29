@@ -104,11 +104,17 @@ pub(crate) fn to_spec(&self, scale: Vec3) -> ShapeSpec {
         Collider::Sphere { radius } => ShapeSpec::Sphere {
             radius: radius * scale.max_element(),
         },
-        Collider::Capsule { half_height, radius } => ShapeSpec::Capsule {
+        Collider::Capsule {
+            half_height,
+            radius,
+        } => ShapeSpec::Capsule {
             half_height: half_height * scale.y,
             radius: radius * scale.x.max(scale.z),
         },
-        Collider::Cylinder { half_height, radius } => ShapeSpec::Cylinder {
+        Collider::Cylinder {
+            half_height,
+            radius,
+        } => ShapeSpec::Cylinder {
             half_height: half_height * scale.y,
             radius: radius * scale.x.max(scale.z),
         },
@@ -230,7 +236,7 @@ The other sharp edge is the **explicit `Default`**: it returns `0.05`, Jolt's ow
 pub struct StaticMarker;
 ```
 
-A **marker component**: it carries no data and exists purely to be matched on. Inserted automatically alongside `JoltBody` when the body is `RigidBody::Static`. Why it's here instead of matching on `RigidBody::Static` in queries: `sync_transforms` runs every tick over every body; `With<RigidBody>, Without<StaticMarker>` lets Bevy's archetype system exclude all statics *architecturally* (they never even enter the iteration) rather than testing an enum per entity per frame. What breaks without it: a static floor would get its `Transform` rewritten from the physics world every tick, clobbering any user repositioning and wasting sync bandwidth.
+A **marker component**: it carries no data and exists purely to be matched on. Inserted automatically alongside `JoltBody` when the body is `RigidBody::Static`. Why it's here instead of matching on `RigidBody::Static` in queries: `sync_transforms` runs every tick over every body; the `Without<StaticMarker>` filter (the `With<RigidBody>` that once sat beside it lives in the fetch as `&RigidBody` now) lets Bevy's archetype system exclude all statics *architecturally* (they never even enter the iteration) rather than testing an enum per entity per frame. What breaks without it: a static floor would get its `Transform` rewritten from the physics world every tick, clobbering any user repositioning and wasting sync bandwidth.
 
 ---
 
@@ -252,6 +258,35 @@ Note it's consumed **at every (re)spawn, but only there** (`Or<(Changed<RigidBod
 
 ---
 
+## 8. `TransformDriven`: the kinematic ownership marker
+
+```rust
+/// Marks a kinematic body as driven by user `Transform` edits.
+///
+/// While marked, the entity's local `Transform` is **user-authoritative**:
+/// `sync_transforms` deliberately does not mirror the physics state into
+/// it (that mirror-write is what laundered the parent's motion out of the
+/// drive target for parented bodies — the drive would chase its own tail
+/// and preserve the status-quo world pose instead of tracking the parent
+/// frame). The per-tick kinematic drive issues `move_kinematic` toward
+/// parent frame × local, so propagation renders the truth regardless, and
+/// each component keeps a single writer: the user writes the local of a
+/// marked body, sync writes everything else.
+///
+/// Removed when the user writes a velocity component (the velocity path
+/// takes over) or the body is respawned. Managed by Bolt. Manual
+/// insertion: on a non-kinematic it is inert (the drive skips it and sync
+/// keeps mirroring); on a kinematic it claims the drive immediately,
+/// halting velocity-path motion at the body's current pose.
+#[derive(Component, Debug, Clone, Copy, Default, Reflect)]
+#[reflect(Component)]
+pub struct TransformDriven;
+```
+
+The newest marker, and — since the user-authoritative-local fix — reflected and registered like its siblings. Its contract is unusual enough to spell out: when you edit the `Transform` of a kinematic body, `apply_user_transforms` claims the marker on it instead of teleporting the Jolt body; from that moment the entity's **local `Transform` is user-authoritative** — `sync_transforms` deliberately skips mirroring the physics pose into it, so the per-tick `move_transform_driven_kinematics` system reads your intent directly when it computes `parent frame × local` and issues `move_kinematic` with real velocity. (Velocity components still mirror while marked — they can't launder intent, and they're how the drive's decay-to-zero is observable.) The skip is not cosmetic: the old mirror-write laundered the parent's motion out of the drive target for parented bodies, making them hold a fixed world pose instead of tracking the parent frame — the single-writer fix and its story are told on the [Systems page](bolt-bevy-Systems). The skip is also **kinematic-gated** (`marker present && RigidBody::Kinematic`, not the marker alone): a hand-inserted marker on a dynamic body keeps its mirror, so it can't freeze the ECS pose while gravity keeps moving Jolt. Writing a velocity component by hand strips the marker again — `apply_velocities` treats that as the velocity path taking over — and a respawn strips it too, because a fresh body starts unowned. The exits are exhaustive: removing the body's `RigidBody` or `Collider` strips it (both lifecycle observers name it in their removal tuples), and a failed fresh spawn strips it as well — the marker can never outlive the body it named. It is exported from the [prelude](https://github.com/ItsPouria/bolt/blob/master/bolt-bevy/src/prelude.rs) through the components glob so user code can query it, though gameplay code rarely needs to: the marker's life cycle is Bolt's business. Manual insertion's semantics are **per body type**, and the marker's doc comment spells them out because "does nothing" is only half the story. On a **non-kinematic** the marker is inert, by two mechanisms: the [drive skips it ECS-side](bolt-bevy-Systems) — the loop's first statement is a `RigidBody::Kinematic` gate, so a wrongly-marked body costs nothing per tick, not even the futile `GetMotionType` refusal [core's kinematic-only guard](bolt-core-World) would otherwise deliver — and sync keeps mirroring (the gate above), where an earlier revision's marker-only mirror skip would have frozen a marked dynamic body's ECS view while gravity moved Jolt, making manual insertion badly false for exactly that body type. On a **kinematic**, though, a hand-inserted marker is *live*: it claims the drive immediately — the very next tick's `move_transform_driven_kinematics` starts issuing `move_kinematic` toward `parent frame × local`, reading the local as user intent — which halts velocity-path motion at the body's current pose (target ≡ current, and the drive's decay zeroes the velocity). A marker is not a decoration; it is an ownership transfer — one more reason the cheat sheet says Bolt manages it. Why a marker at all (two authoring paths must coexist), how a spawn-time insert is kept from claiming it (the birth-tick discriminator), and why an edit lands on the same tick it is made — that story is told once, on the [Systems page](bolt-bevy-Systems).
+
+---
+
 ## Component cheat sheet
 
 | Component | You add it? | Purpose |
@@ -263,6 +298,7 @@ Note it's consumed **at every (re)spawn, but only there** (`Or<(Changed<RigidBod
 | `LinearDamping` | optional (auto-inserted) | 1/s; set **before spawn** — read once, later changes ignored until respawn |
 | `AngularDamping` | optional (auto-inserted) | 1/s; same read-at-spawn lifecycle, for spin decay |
 | `ContinuousCollision` | optional | Enable CCD at spawn |
+| `TransformDriven` | ❌ Bolt manages it | Kinematic `Transform`-edit ownership: claimed on your edit, stripped when you write a velocity, the body respawns, or its `RigidBody`/`Collider` is removed — while held on a kinematic, your local `Transform` is user-authoritative (sync skips mirroring into it) and the per-tick `move_kinematic` path drives the body |
 | `JoltBody` | ❌ Bolt inserts it | The entity ↔ handle link; read `.handle()` |
 | `StaticMarker` | ❌ Bolt inserts it | Excludes statics from transform sync |
 

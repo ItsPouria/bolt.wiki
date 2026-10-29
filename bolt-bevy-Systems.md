@@ -1,8 +1,8 @@
 # Systems & the FixedUpdate Pipeline: `bolt-bevy/src/systems.rs`
 
-Every behavior Bolt exhibits each tick lives in this one file: five ordered stages, six systems, three lifecycle observers. This page walks the file in order, then assembles the whole tick into a diagram. The prerequisite for reading it is one Bevy concept:
+Every behavior Bolt exhibits each tick lives in this one file — one exception: `apply_gravity`, [stage 3](#4-stage-3-apply_gravity), lives in its own twenty-line module (`gravity.rs`) — five ordered stages, seven systems, three lifecycle observers. This page walks the file in order, then assembles the whole tick into a diagram. The prerequisite for reading it is one Bevy concept:
 
-**Change detection.** Every component and resource in Bevy tracks when it was last mutated. A query filter like `Changed<T>` matches only entities whose `T` was written since that system last ran. For velocities (`LinearVelocity`/`AngularVelocity`), physics-driven writes are *hidden* from change detection via `bypass_change_detection()`, so anything that fires `Changed<LinearVelocity>` is, by construction, a user edit. For `Transform`, `sync_transforms` intentionally marks moving bodies as changed so Bevy's transform propagation and renderer see the motion — so `apply_user_transforms` can't use the same trick. Instead it compares each change's tick against the [`LastPhysicsSyncTick`](#6-stage-5-sync_transforms-results-flow-back-up) resource: a `Changed<Transform>` written by `sync_transforms` itself carries that system's exact run tick and is skipped, leaving a tight divergence threshold as the residual float-noise filter for whatever survives.
+**Change detection.** Every component and resource in Bevy tracks when it was last mutated. A query filter like `Changed<T>` matches only entities whose `T` was written since that system last ran. For velocities (`LinearVelocity`/`AngularVelocity`), physics-driven writes are *hidden* from change detection via `bypass_change_detection()`, so anything that fires `Changed<LinearVelocity>` is, by construction, a user edit. For `Transform`, `sync_transforms` intentionally marks moving bodies as changed so Bevy's transform propagation and renderer see the motion — so `apply_user_transforms` can't use the same trick. Instead it compares each change's tick against the [`LastPhysicsSyncTick`](#6-stage-5-sync_transforms-results-flow-back-up) resource: a `Changed<Transform>` written by `sync_transforms` itself carries that system's exact run tick and is skipped; a second, birth-tick comparison ([below](#the-birth-tick-discriminator-spawn-placement-is-not-motion)) discards spawn placement the same way; and a tight divergence threshold remains as the residual float-noise filter for whatever survives.
 
 ---
 
@@ -32,6 +32,7 @@ FixedUpdate (runs 0..N × per frame, fixed Δt)
 ├─ 1. Spawn            spawn_physics_bodies
 │     ⚑ ApplyDeferred  (command flush barrier — JoltBody visible immediately)
 ├─ 2. ApplyVelocities  apply_velocities → apply_user_transforms
+│                      → move_transform_driven_kinematics
 ├─ 3. ApplyGravity     apply_gravity            (only when Gravity changed)
 ├─ 4. Step             step_physics             (the only place time advances)
 └─ 5. SyncTransforms   sync_transforms          (Jolt → ECS writeback)
@@ -131,6 +132,10 @@ match body_id {
         }
         let mut entity_cmds = commands.entity(entity);
         entity_cmds.insert(JoltBody(id));
+        // A respawn is a fresh body: a marker from the previous one
+        // must not survive (e.g. a kinematic switched to dynamic
+        // would keep a stale TransformDriven the move refuses anyway).
+        entity_cmds.remove::<TransformDriven>();
         if *rigidbody == RigidBody::Static {
             entity_cmds.insert(StaticMarker);
         } else {
@@ -152,18 +157,22 @@ match body_id {
             "Failed to spawn physics body for entity {:?}; removing RigidBody and Collider",
             entity
         );
-        commands
-            .entity(entity)
-            .remove::<(RigidBody, Collider, JoltBody, StaticMarker)>();
+        commands.entity(entity).remove::<(
+            RigidBody,
+            Collider,
+            JoltBody,
+            StaticMarker,
+            TransformDriven,
+        )>();
     }
 }
 ```
 
-The `Some` arm is success: the new `JoltBody` is inserted (the entity↔body link), plus [`StaticMarker`](bolt-bevy-Components) for statics (or stripped unconditionally for dynamic/kinematic bodies so entities transitioning away from `Static` never retain a stale marker) — and only *then* is the old body destroyed, so on the Jolt side the entity is never without a live body: the replacement exists before the predecessor dies. (The ECS component swap itself lands at the [`ApplyDeferred`](Glossary) barrier below, so within the tick the entity's old `JoltBody` briefly points at the destroyed handle — harmless, since every world API rejects stale handles and the flush is the next thing that runs.)
+The `Some` arm is success: the new `JoltBody` is inserted (the entity↔body link), plus [`StaticMarker`](bolt-bevy-Components) for statics (or stripped unconditionally for dynamic/kinematic bodies so entities transitioning away from `Static` never retain a stale marker) — and the [`TransformDriven`](bolt-bevy-Components) marker is stripped too, because a respawn builds a fresh body and a marker from the previous one must not survive it. And only *then* is the old body destroyed, so on the Jolt side the entity is never without a live body: the replacement exists before the predecessor dies. (The ECS component swap itself lands at the [`ApplyDeferred`](Glossary) barrier below, so within the tick the entity's old `JoltBody` briefly points at the destroyed handle — harmless, since every world API rejects stale handles and the flush is the next thing that runs.)
 
 The first `None` arm is a **failed respawn** (invalid damping, invalid collider dims, non-finite/unnormalized pose or velocity, world at capacity — whatever made the wrapper's `spawn_body` return `None` for an entity that already had a body). Nothing is torn down: the last-known-good `JoltBody` keeps simulating, a `warn!` records the rejection, and because the offending `RigidBody`/`Collider` component is still there unmodified, fixing it later fires `Changed` again and the respawn is retried. [`test_failed_respawn_keeps_previous_body_simulating`](Testing-Strategy) pins exactly this: mutate a `Collider` to negative extents, assert the original handle survives and keeps falling, then fix the collider and assert a fresh handle appears.
 
-The bare `None` arm is a **failed fresh spawn**. Keeping a `RigidBody`/`Collider` pair with no body behind it would be confusing at best, so the physics components (`RigidBody`, `Collider`, `JoltBody`, `StaticMarker`) are stripped, with a `warn!` logging the failure. Removing them also resets the lifecycle: if user code re-adds the components later, `Changed` fires again and the spawn is deliberately retried. There's a unit test (`test_spawn_physics_bodies_failure`) pinning that a negative-extents entity ends up with no `JoltBody`.
+The bare `None` arm is a **failed fresh spawn**. Keeping a `RigidBody`/`Collider` pair with no body behind it would be confusing at best, so the physics components (`RigidBody`, `Collider`, `JoltBody`, `StaticMarker`) are stripped — `TransformDriven` too, so an ownership marker cannot outlive the body it named — with a `warn!` logging the failure. Removing them also resets the lifecycle: if user code re-adds the components later, `Changed` fires again and the spawn is deliberately retried. There's a unit test (`test_spawn_physics_bodies_failure`) pinning that a negative-extents entity ends up with no `JoltBody`.
 
 The velocity-continuous respawn has its own end-to-end test: [`test_collider_mutation_preserves_jolt_velocity_without_velocity_components`](Testing-Strategy) drops a body with *no* `LinearVelocity` component (Jolt is the only place its velocity lives), mutates the `Collider` mid-fall, and asserts the body keeps falling — a respawn that lost the Jolt-side velocity would freeze it in mid-air.
 
@@ -184,16 +193,29 @@ Without that barrier, stage 2 (`apply_velocities`, which queries `&JoltBody`) wo
 
 ```rust
 pub fn apply_velocities(
+    mut commands: Commands,
     mut physics_world: ResMut<PhysicsWorld>,
     query: Query<
-        (&JoltBody, Option<&LinearVelocity>, Option<&AngularVelocity>),
+        (
+            Entity,
+            &JoltBody,
+            Option<&LinearVelocity>,
+            Option<&AngularVelocity>,
+            Option<&TransformDriven>,
+        ),
         (
             Or<(Changed<LinearVelocity>, Changed<AngularVelocity>)>,
             Without<StaticMarker>,
         ),
     >,
 ) {
-    for (body, lin_vel, ang_vel) in query.iter() {
+    for (entity, body, lin_vel, ang_vel, transform_driven) in query.iter() {
+        if transform_driven.is_some() {
+            // The user wrote a velocity by hand: the velocity path takes over,
+            // and the per-tick MoveKinematic drive must stop — otherwise next
+            // tick's move (target == current) would cancel this velocity.
+            commands.entity(entity).remove::<TransformDriven>();
+        }
         if let Some(vel) = lin_vel {
             physics_world.set_linear_velocity(body.0, **vel);
         }
@@ -206,22 +228,35 @@ pub fn apply_velocities(
 
 The canonical change-detection system: it only iterates dynamic/kinematic entities (`Without<StaticMarker>`) whose velocity components were *modified by user code this tick*. Remember why that works: stage 5 (`sync_transforms`) writes physics-produced velocities back with `bypass_change_detection()`, so those writes never fire `Changed` here. Anything this system sees is a genuine user edit: a kinematic platform's script, an impulse, a gameplay teleport-with-velocity.
 
-This is *the* supported way to move kinematic bodies (the [kinematic_elevator example](https://github.com/ItsPouria/bolt/blob/master/bolt-examples/src/bin/kinematic_elevator.rs) is nothing but a system that writes `LinearVelocity`).
+That genuine-edit guarantee is also what makes the first loop body safe. A kinematic whose `Transform` you edit carries the [`TransformDriven`](bolt-bevy-Components) marker ([claimed below](#kinematic-edits-claim-ownership-instead-of-teleporting)), and the per-tick drive [further below](#move_transform_driven_kinematics-the-per-tick-drive) answers it by issuing `move_kinematic` every fixed tick. Left alone, that drive would cancel a hand-written velocity one tick later: target == current computes zero displacement, and the velocity you just set decays to nothing. So the strip above is ownership arbitration: **the velocity path takes the wheel the moment the user hand-writes a velocity.** No body-type check guards the strip — Bolt's claim path only ever marks kinematics, and a hand-inserted marker on any other body type is inert ([the marker's per-type semantics](bolt-bevy-Components)), so an unconditional strip costs nothing. The arbitration is complete with one last exit: [`spawn_physics_bodies`](#2-stage-1-spawn_physics_bodies) strips the marker on respawn, because a fresh body starts unowned — a kinematic switched to dynamic would otherwise carry a stale note the per-tick move refuses to act on anyway (`test_respawn_strips_transform_driven` pins it: claim first, mutate the `Collider`, respawn, and the marker is gone).
 
-### `apply_user_transforms`: teleporting by moving the `Transform`
+This is one of the two supported ways to move kinematic bodies — writing a velocity, or editing the `Transform` and letting the marker path drive it (below); the [kinematic_elevator example](https://github.com/ItsPouria/bolt/blob/master/bolt-examples/src/bin/kinematic_elevator.rs) is nothing but a system that writes `LinearVelocity`.
+
+### `apply_user_transforms`: user `Transform` edits flow down
 
 Also in `ApplyVelocities`, explicitly `.after(apply_velocities)`:
 
 ```rust
 pub fn apply_user_transforms(
+    mut commands: Commands,
     mut physics_world: ResMut<PhysicsWorld>,
-    query: Query<(Entity, &JoltBody, Ref<Transform>, Option<&ChildOf>), Changed<Transform>>,
+    query: Query<
+        (
+            Entity,
+            &RigidBody,
+            &JoltBody,
+            Ref<JoltBody>,
+            Ref<Transform>,
+            Option<&ChildOf>,
+        ),
+        Changed<Transform>,
+    >,
     transform_helper: TransformHelper,
     last_sync_tick: Option<Res<LastPhysicsSyncTick>>,
 ) {
 ```
 
-Runs over entities whose local `Transform` changed. Two signature details matter. The fetch takes `Ref<Transform>` instead of `&Transform` because the system needs `transform.last_changed()` — the exact tick this particular change happened on. And it takes `Option<&ChildOf>` rather than an `Option<&GlobalTransform>`: for root entities (`child_of.is_none()`), `(transform.translation, transform.rotation)` is read directly without invoking `TransformHelper`; only child entities (`child_of.is_some()`) compute their global transform through the hierarchy, falling back to the local values if the helper can't resolve the chain. Unlike velocity components, `sync_transforms` (stage 5) *intentionally mutates* `Transform` without bypassing change detection—because Bevy's transform propagation and renderer require `Changed<Transform>` to know that dynamic meshes moved. Consequently, every moving physical entity will fire `Changed<Transform>` on the following frame.
+Runs over entities whose local `Transform` changed. Three signature details matter. The fetch takes `Ref<Transform>` instead of `&Transform` because the system needs `transform.last_changed()` — the exact tick this particular change happened on — and `Ref<JoltBody>` for the same reason on the body's *creation* tick (the discriminator below needs both). It takes `&RigidBody` because what to do with an edit now depends on the motion type. And it takes `Option<&ChildOf>` rather than an `Option<&GlobalTransform>`: for root entities (`child_of.is_none()`), `(transform.translation, transform.rotation)` is read directly without invoking `TransformHelper`; only child entities (`child_of.is_some()`) compute their global transform through the hierarchy, falling back to the local values if the helper can't resolve the chain. Unlike velocity components, `sync_transforms` (stage 5) *intentionally mutates* `Transform` without bypassing change detection—because Bevy's transform propagation and renderer require `Changed<Transform>` to know that dynamic meshes moved. Consequently, every moving physical entity will fire `Changed<Transform>` on the following frame.
 
 ### `LastPhysicsSyncTick`: skipping engine writes by tick
 
@@ -229,7 +264,7 @@ To distinguish legitimate user teleports from normal physics motion, the system 
 
 ```rust
 let sync_tick = last_sync_tick.and_then(|t| t.0);
-for (entity, body, transform, child_of) in query.iter() {
+for (entity, rigidbody, body, jolt_body_ref, transform, child_of) in query.iter() {
     // Ignore Transform changes that were written by `sync_transforms`
     if sync_tick == Some(transform.last_changed()) {
         continue;
@@ -245,6 +280,66 @@ pub struct LastPhysicsSyncTick(pub(crate) Option<bevy::ecs::change_detection::Ti
 
 `sync_transforms` stamps its run's tick into the resource as its very first action, via Bevy's `SystemChangeTick` system parameter (`sync_tick.0 = Some(system_change_tick.this_run())`). `apply_user_transforms` then skips any `Changed<Transform>` whose `last_changed()` equals that tick — i.e. exactly the writes `sync_transforms` itself made. The exact-tick comparison is sound because Bevy allocates a distinct change tick to every system run: a write made by any other system, or by user code, necessarily lands on a different tick than the one recorded. The field is `pub(crate)` so callers can't fabricate or mutate the tick; the type is public only because the systems taking it as a parameter are public.
 
+### The birth-tick discriminator: spawn placement is not motion
+
+The tick-skip above filters *sync's* writes. It cannot see one last engine-adjacent write: the spawn tick's bundle insert. Spawning an entity with `Transform` in the bundle **is** a `Changed<Transform>` write, and the tick-skip has no `LastPhysicsSyncTick` record to compare it against. Without a guard, every kinematic would be marked as "edited" at birth — and the per-tick move [below](#move_transform_driven_kinematics-the-per-tick-drive), whose target equals the current pose at spawn, would cancel velocity-path motion every tick, neutering the elevator example and every velocity-driven kinematic.
+
+The discriminator is **tick precedence**, one comparison:
+
+```rust
+// A Transform write that predates (or shares the tick with) the
+// JoltBody's creation is spawn placement, not user motion — the
+// body was just created at that pose. Claiming ownership for it
+// would mark every kinematic at birth, and the per-tick move
+// (target == current) would cancel velocity-path motion every tick.
+// Tick precedence (not `is_added`, whose "since this system last
+// ran" semantics treat everything as new on a system's first run)
+// works both in the pipeline and under run_system_once tests.
+//
+// Two known edges, both accepted: the raw u32 compare is not
+// wraparound-aware, and the u32 straddle across a change-tick wrap
+// can misfire in BOTH directions — an ancient spawn read as newer
+// than a fresh edit (skipped: a lost claim), or a placement write
+// at u32::MAX−k read as older than a post-wrap flush (a false
+// claim at birth). The vulnerable window per wrap equals the
+// spawn-to-edit gap (any pair straddling the wrap misfires, however
+// far apart); long-running servers that spawn kinematics
+// continuously will eventually hit one. A wrap-aware compare
+// (half-range wrapping_sub, like Tick::is_newer) would close it if
+// this ever matters in practice. And a Commands-queued Transform
+// write landing on the JoltBody's own flush tick is treated as
+// placement forever — "placement wins" is the safe reading of an
+// ambiguous case.
+if transform.last_changed().get() <= jolt_body_ref.last_changed().get() {
+    continue;
+}
+```
+
+A `Transform` write whose tick predates (or shares) the `JoltBody`'s creation tick is placement, never motion — the body was created *at* that pose. The comment records the rejected alternative: `Ref::is_added` looks like the natural tool, but its "since this system last ran" semantics treat everything as new on a system's first run, which breaks `run_system_once` unit tests, where the system has no earlier run to compare against. Tick precedence works identically in the real schedule and under one-shot tests — five of this file's tests advance the change tick with an intermediate `sync_transforms` run between spawn and edit, exactly as the real schedule advances it between system runs. The comment also documents the comparison's two accepted edges. The raw `u32` compare is not wraparound-aware, and the u32 straddle across a change-tick wrap can misfire in *both* directions: an ancient spawn read as newer than a fresh edit (the edit is skipped — a lost claim), or a placement write near `u32::MAX` read as older than a post-wrap flush (a false claim at birth). The vulnerable window per wrap equals the *spawn-to-edit gap* — any spawn/edit pair straddling the wrap misfires, however far apart they sit — so long-running servers that spawn kinematics continuously will eventually hit one, and a wrap-aware compare (half-range `wrapping_sub`, like Bevy's `Tick::is_newer`) would close it if this ever matters in practice. (An earlier revision sized this window at ~1–2 change ticks; the correction: any pair straddling the wrap is exposed, not just near-adjacent ones.) The other edge: a `Commands`-queued Transform write landing on the `JoltBody`'s own flush tick reads as placement forever — "placement wins" is the safe reading of an ambiguous case.
+
+### Kinematic edits claim ownership instead of teleporting
+
+With both kinds of engine write classified away, whatever survives is a genuine user edit — and what happens next depends on the motion type:
+
+```rust
+if *rigidbody == RigidBody::Kinematic {
+    // Don't teleport: hand ownership to the per-tick MoveKinematic
+    // path. From here on the entity's local Transform is
+    // user-authoritative (sync stops mirroring into it), so the
+    // drive reads the user's intent directly. The auto sync point
+    // on this system's ordering edge flushes the marker before the
+    // move system runs, so the edit lands on this same tick's step.
+    // Tiebreak: a velocity write and a Transform edit on the same
+    // tick means this claim runs AFTER apply_velocities' strip —
+    // the Transform edit wins, ownership following the most recent
+    // authoring intent.
+    commands.entity(entity).insert(TransformDriven);
+    continue;
+}
+```
+
+Dynamic and static bodies keep the teleport semantics (the [divergence threshold](#the-divergence-threshold-now-noise-tight) below). A kinematic instead claims the [`TransformDriven`](bolt-bevy-Components) marker and defers to the per-tick system [below](#move_transform_driven_kinematics-the-per-tick-drive), which drives it toward the ECS-derived pose with real velocity — the whole point being riders: a platform that arrives by teleport arrives at zero velocity and carries nothing, and friction acts only on velocity. There is no marker-chain latency: **the edit lands on the same tick it is made.** The insert is a queued `Commands` write, but the system's explicit `.after(apply_user_transforms)` edge to `move_transform_driven_kinematics` makes Bevy insert an automatic sync point there, which flushes the marker before the move system runs — claim, drive, and this tick's `step` landing the pose, all in one tick. Any latency a user perceives is `FixedUpdate` scheduling (0..N ticks per rendered frame), not this chain. The comment also records the same-tick tiebreak: if a velocity write and a `Transform` edit land on one tick, this claim runs *after* [`apply_velocities`](#3-stage-2-apply_velocities-user-edits-flow-down)'s strip, so the Transform edit wins — ownership follows the most recent authoring intent. The claim itself is pinned by a unit test in this file, `test_kinematic_transform_edit_claims_ownership_not_teleport`: after a genuine 5 mm kinematic edit, the marker is present *and* Jolt is still exactly at its spawn pose — unmoved at that instant because only the claiming system has run; the move system and the landing happen later in that same tick.
+
 ### The divergence threshold, now noise-tight
 
 This tick check replaced an earlier design where a divergence threshold alone had to classify every `Changed<Transform>` — coarse enough to absorb float noise on engine writes, which meant genuine small user edits below the threshold were silently ignored. With the tick doing the discrimination, the threshold is free to tighten:
@@ -257,13 +352,98 @@ if let Some((world_pos, world_rot)) = physics_world.get_transform(body.0)
 }
 ```
 
-Only if ECS and Jolt genuinely disagree does it call `set_position_and_rotation`, core's teleport, which also wakes the sleeping body. The threshold — `1e-6` squared-distance on position, `1e-5` on the rotation dot product — now matches `sync_transforms`' write-back deadband exactly; its job is absorbing float noise, not classifying writes. The tightening is observable: the old `1e-4` squared-distance floor ignored any nudge smaller than a centimeter, and the unit test `test_apply_user_transforms_small_nudge_after_sync` (in this file's test module) now nudges an entity by **5 mm** after a `sync_transforms` run and asserts the teleport lands in Jolt. For child entities with local transform modifications, their world transform is resolved via `TransformHelper` before checking divergence against Jolt. (Note: in Bevy ECS, moving a *parent* modifies `parent.Transform` without triggering `Changed<Transform>` on children; hierarchy teleports are initiated by transforming the physical entity itself).
+Only if ECS and Jolt genuinely disagree does it call `set_position_and_rotation`, core's teleport, which also wakes the sleeping body. The threshold — `1e-6` squared-distance on position, `1e-5` on the rotation dot product — now matches `sync_transforms`' write-back deadband exactly; its job is absorbing float noise, not classifying writes. The tightening is observable: the old `1e-4` squared-distance floor ignored any nudge smaller than a centimeter, and the unit test `test_apply_user_transforms_small_nudge_after_sync` (in this file's test module) now nudges a **dynamic** entity by **5 mm** after a `sync_transforms` run and asserts the teleport lands in Jolt. The dynamic body is deliberate: kinematic edits no longer take this path at all — they claim the marker ([above](#kinematic-edits-claim-ownership-instead-of-teleporting)) — so the teleport semantics and their eat-window invariant (a genuine post-spawn edit survives the birth-tick discriminator) are pinned where they still apply. For child entities with local transform modifications, their world transform is resolved via `TransformHelper` before checking divergence against Jolt. (Note: in Bevy ECS, moving a *parent* modifies `parent.Transform` without triggering `Changed<Transform>` on children; hierarchy teleports are initiated by transforming the physical entity itself).
 
-**Known limitation:** for a child whose ancestor chain contains a *moving physics body*, that `TransformHelper` resolution reads `GlobalTransform` state one propagation behind inside `FixedUpdate`, so each user edit can teleport the body to a pose one tick stale relative to the ancestor's true Jolt frame. The error is bounded per edit and does not compound — the next sync re-expresses the local against the fresh frame — but it is real. The fix plan reuses `compute_world_affine` on the *parent* (calling it on the entity itself would return its Jolt pose and discard the user's edit); it's tracked in [#11](https://github.com/ItsPouria/bolt/issues/11).
+**Known limitation (dynamic/static teleport path only).** For a child whose ancestor chain contains a *moving physics body*, that `TransformHelper` resolution reads `GlobalTransform` state one propagation behind inside `FixedUpdate`, so each user edit can teleport the body to a pose one tick stale relative to the ancestor's true Jolt frame. The error is bounded per edit and does not compound — the next sync re-expresses the local against the fresh frame — but it is real. The remedy is exactly what the kinematic path below already does: build the frame with `compute_world_affine` on the *parent* (calling it on the entity itself would return its Jolt pose and discard the user's edit); wiring that into the teleport path is still tracked in [#11](https://github.com/ItsPouria/bolt/issues/11).
+
+### `move_transform_driven_kinematics`: the per-tick drive
+
+The system that makes the marker's promise good, wired in `ApplyVelocities`, explicitly `.after(apply_user_transforms)` — the same explicit edge whose auto-inserted sync point flushes the marker [above](#kinematic-edits-claim-ownership-instead-of-teleporting):
+
+```rust
+#[allow(clippy::type_complexity)]
+pub fn move_transform_driven_kinematics(
+    mut physics_world: ResMut<PhysicsWorld>,
+    // Reads the entity's local Transform, which for marked bodies is pure
+    // user intent (sync does not mirror into it — that mirroring is what
+    // laundered the parent frame out of the target for parented bodies).
+    query: Query<(&JoltBody, &RigidBody, &Transform, Option<&ChildOf>), With<TransformDriven>>,
+    parent_bodies: Query<&JoltBody, With<RigidBody>>,
+    body_globals: Query<&GlobalTransform, With<RigidBody>>,
+    plain_hierarchy: Query<(Option<&ChildOf>, &Transform), Without<RigidBody>>,
+    time: Res<Time<Fixed>>,
+) {
+    let delta_time = time.delta_secs();
+    for (body, rigidbody, transform, child_of) in query.iter() {
+        // ECS-side kinematic gate: a hand-inserted marker on a dynamic or
+        // static body is inert (the drive refuses non-kinematics in
+        // bolt-core), so skip it here rather than paying a futile
+        // GetMotionType FFI refusal every tick.
+        if *rigidbody != RigidBody::Kinematic {
+            continue;
+        }
+
+        let target_affine = match child_of {
+            Some(child_of) => compute_world_affine(
+                child_of.parent(),
+                &parent_bodies,
+                &body_globals,
+                &plain_hierarchy,
+                &physics_world,
+            )
+            .map(|parent_affine| parent_affine * transform.compute_affine()),
+            None => Some(transform.compute_affine()),
+        };
+
+        let Some(target_affine) = target_affine else {
+            continue;
+        };
+        // Scale is deliberately dropped: MoveKinematic takes only the pose.
+        let (_, rotation, position) = target_affine.to_scale_rotation_translation();
+
+        // Refusal semantics, checked on the FINISHED target: NaN can enter
+        // through any ingredient — the entity's local, a plain parent's
+        // transform, a NaN scale via the parent frame — and all routes
+        // converge here, after the composition. Sending a non-finite
+        // target would be refused by move_kinematic's pre-FFI guard,
+        // leaving the body holding its LAST drive velocity forever
+        // (bolt-core's persistence contract) — a runaway, potentially
+        // triggered by a sibling script's bad parent transform rather
+        // than this body's own code. Halt instead. The warn fires only
+        // when there is actually a runaway to stop (velocity non-zero),
+        // so a persistently-poisoned script logs once, not per tick.
+        if !position.is_finite() || !rotation.is_finite() {
+            if physics_world
+                .get_linear_velocity(body.0)
+                .is_some_and(|v| v != Vec3::ZERO)
+            {
+                warn!("TransformDriven target is non-finite; halting body to prevent a runaway");
+            }
+            physics_world.set_linear_velocity(body.0, Vec3::ZERO);
+            physics_world.set_angular_velocity(body.0, Vec3::ZERO);
+            continue;
+        }
+
+        physics_world.move_kinematic(body.0, position, rotation, delta_time);
+    }
+}
+```
+
+Every marked kinematic gets a `move_kinematic` toward the ECS-derived pose, every fixed tick, through the wrapper's delegating [`move_kinematic`](bolt-bevy-Wrapper-and-Plugin) — core converts *target over `delta_time`* into an internally-set velocity ([the contract](bolt-core-World)), which is what gives the motion real velocity for friction and contacts to respond to. Five decisions carry the design:
+
+- **Issued unconditionally, not on `Changed<Transform>`.** The velocity `move_kinematic` sets **persists until re-issued**. Issuing only when the `Transform` changed would leave that last velocity in place after the user's script stops editing — the platform would drift forever. Issuing every tick makes "stopped editing" mean "target ≡ current pose," so the computed velocity decays to zero and the body halts gracefully. (Core pins the persistence semantics with `test_move_kinematic_velocity_persists_until_reissued`; the acceptance test pinning the carry itself is the [`rider test`](Testing-Strategy) in Tier 3, and the halt itself is pinned there too — `test_transform_driven_platform_halts_when_script_stops` lets a platform's script stop mid-run and asserts zero drift for a full second after.)
+- **The target is ECS-derived — the user's authority.** A root body takes its own `Transform`; a parented body composes the parent's world frame via `compute_world_affine` — called on the *parent*, never the entity, whose `JoltBody` would make the helper return the body's *Jolt* pose and silently discard the edit (the same trap the teleport path's [known limitation](#the-divergence-threshold-now-noise-tight) describes for `TransformHelper`). The local `Transform` it reads is trustworthy precisely because of the [single-writer rule below](#the-transform-mirror-guard-one-writer-per-component): once marked, the entity's local Transform is written by the user and by nobody else. This is the [fresh-parent-frame helper](#children-a-fresh-parent-frame-computed-in-the-tick) sync uses, read in the forward direction: parent affine × local affine, instead of inverse × world affine. The parented branch is pinned end to end by the Tier 3 [`frame test`](Testing-Strategy), written specifically to catch the laundering bug the skip below fixes.
+- **Scale is dropped.** The decomposition keeps rotation and position only, because `move_kinematic` takes only a pose — and Jolt never sees scale anyway ([spawn bakes it into colliders](bolt-bevy-Components)).
+- **A marked non-kinematic is skipped ECS-side.** The fetch carries `&RigidBody`, and the loop's first statement is the gate: `if *rigidbody != RigidBody::Kinematic { continue; }`. The *semantics* it encodes — a hand-inserted marker on a dynamic or static body is inert, because [core's `move_kinematic`](bolt-core-World) refuses non-kinematics — already held; what the gate adds is cost: without it, every tick paid a futile `GetMotionType` FFI round-trip just to reach that refusal. With it, a wrongly-marked body costs nothing per tick. And it pairs with the [sync-side gate below](#the-transform-mirror-guard-one-writer-per-component) so the marker's meaning is uniform: on a kinematic it means *driven, local is user-authoritative*; anywhere else it means nothing, and nothing behaves differently because of it.
+- **A non-finite *composed* target halts the body instead of running away.** The check sits after composition and decomposition, on the finished `position`/`rotation` — deliberately, because NaN can enter through *any* ingredient of the target: the entity's own local, a plain parent's `Transform`, a NaN scale riding in through the parent frame. All of those routes converge at the finished target, so that is the one place a single check catches them all. On failure the drive zeroes *both* velocities through the wrapper and skips the tick's move — the ECS local keeps whatever the script wrote (Bevy's standard NaN behavior), but the simulation stops. Without the guard, the script bug would be answered with silence: [core's `move_kinematic`](bolt-core-World) already ignores non-finite targets (its refusal leaves the body untouched), so the NaN move would be dropped and the body would keep its *last* drive velocity — which persists until re-issued — forever: a runaway. The first version of this check tested the entity's own `Transform` *before* composing anything, and the placement was itself a bug: a poisoned *parent* composed a NaN target the check never saw, `move_kinematic` refused it, and a perfectly healthy child held its last drive velocity forever — the same runaway, triggered by a *sibling* script's bug on the parent rather than the body's own code (the review probe measured it: 12 m of drift in four ticks). (And before the single-writer fix, sync's mirror write would have overwritten a bad *local* and self-healed the body; that accident is gone, so the halt is explicit.) The warn is conditional: it fires only when the body's linear velocity is non-zero — i.e. when there is an actual runaway to stop — so a persistently poisoned script logs once, not once per tick. Pinned by two tests in this file's test module: `test_non_finite_target_halts_instead_of_runaway` drives the body, writes a NaN *local*, and across the following four updates asserts `|velocity| < 0.1` and position stable within 5 cm; `test_non_finite_parent_halts_driven_child_instead_of_runaway` covers the parent route — the child's local stays finite throughout while the parent is poisoned — and was written red-first, failing at a 192 m/s runaway before the fix.
+
+Riders are the acceptance proof: the Tier 3 [`rider test`](Testing-Strategy) scripts a 1.5 m/s platform through raw `Transform` writes and asserts an unparented dynamic crate is carried by friction alone — the one carry teleport semantics could never produce.
 
 ---
 
 ## 4. Stage 3: `apply_gravity`
+
+The one pipeline system that lives outside `systems.rs` — the whole of `gravity.rs` is this, plus the `Gravity` resource:
 
 ```rust
 pub fn apply_gravity(mut world: ResMut<PhysicsWorld>, gravity: Res<Gravity>) {
@@ -304,14 +484,16 @@ mut query: Query<
         &mut Transform,
         Option<&ChildOf>,
         &JoltBody,
+        &RigidBody,
         Option<&mut LinearVelocity>,
         Option<&mut AngularVelocity>,
+        Option<&TransformDriven>,
     ),
-    (With<RigidBody>, Without<StaticMarker>),
+    Without<StaticMarker>,
 >,
 ```
 
-`Without<StaticMarker>`: statics are excluded *architecturally* (see the [marker's rationale](bolt-bevy-Components)). Everything else gets its transform rewritten from the simulation every tick; only *velocity mirroring* is gated on the body being active, below.
+`Without<StaticMarker>`: statics are excluded *architecturally* (see the [marker's rationale](bolt-bevy-Components)); the `With<RigidBody>` that used to sit beside it in the filter was dropped as redundant — the `&RigidBody` fetch implies it. Two members of the fetch exist only so the per-body loop can recognize the one body class whose `Transform` must *not* be rewritten: `Option<&TransformDriven>` marks the class, and `&RigidBody` — added when the skip became kinematic-gated — narrows it to kinematics ([the guard below](#the-transform-mirror-guard-one-writer-per-component)). Everything else gets its transform rewritten from the simulation every tick; only *velocity mirroring* is gated on the body being active, below.
 
 Beyond the main query, the system takes six parameters. Two close the loop with [`apply_user_transforms`](#3-stage-2-apply_velocities-user-edits-flow-down): `last_sync_tick: Option<ResMut<LastPhysicsSyncTick>>` and Bevy's `SystemChangeTick`. The other four feed the child-entity branch: `physics_world: Res<PhysicsWorld>` supplies body poses (including those of physics-body parents), and the three *parent-frame* queries — `parent_bodies: Query<&JoltBody, With<RigidBody>>`, `body_globals: Query<&GlobalTransform, With<RigidBody>>` (physics bodies' ECS scale — Jolt never sees scale, so the frame gets it from here), and `plain_hierarchy: Query<(Option<&ChildOf>, &Transform), Without<RigidBody>>` — are the ingredients of the fresh parent frame documented [below](#children-a-fresh-parent-frame-computed-in-the-tick). Its first action each run is to stamp its own change tick into the resource:
 
@@ -351,6 +533,50 @@ Note what's *missing*: a `continue`. The gate covers velocity mirroring only —
 
 What the gate still does: zero the velocity components of inactive bodies — asleep ones (statics never even arrive, thanks to `Without<StaticMarker>`; a stale handle also reports inactive) — so gameplay code reading `LinearVelocity` doesn't see a stale launch velocity from before the body fell asleep. The zeroing goes through `bypass_change_detection()`, so it doesn't masquerade as a user edit and echo back into Jolt via `apply_velocities`, and both writes are guarded by `!= Vec3::ZERO` so an already-zero component isn't even nominally written.
 
+### The transform-mirror guard: one writer per component
+
+Everything from the deadband below through the child-entity branch is wrapped in one condition, and its comment is the longest in the file because it encodes the feature's hardest-won lesson:
+
+```rust
+// Transform sync runs for sleeping bodies too: a sleeping body's
+// Jolt pose is fixed, but its parent's frame may be moving, and the
+// local re-expression must continue or the ECS mirror drifts along
+// with the parent (#4). Stale handles return None and skip all of
+// this; a sleeping root body compares equal and writes nothing.
+//
+// EXCEPT Transform-driven kinematics: their local Transform is
+// user-authoritative (the drive's target is parent frame × local),
+// and mirroring the Jolt pose back into it would launder the
+// parent's motion out of the target — the drive would chase its
+// own tail and hold the status-quo world pose instead of tracking
+// the parent frame. Velocities still mirror; the drive lands the
+// body at parent × local within a sub-step (the target is computed
+// from the parent's pre-step pose, so a fast parent shows one
+// sub-step of lag — v·dt), and propagation renders from the same
+// frame, so the ECS view is exact.
+// Kinematic-gated: a hand-inserted marker on a dynamic body must
+// not freeze its ECS mirror (the drive refuses non-kinematics, so
+// nothing would ever write the local) — the invariant "marker
+// present ⇒ the drive is actually driving" holds only for
+// kinematics, so only they get the mirror skip.
+let transform_driven_kinematic =
+    transform_driven.is_some() && *rigidbody == RigidBody::Kinematic;
+if !transform_driven_kinematic
+    && let Some((world_pos, world_rot)) = physics_world.get_transform(body.0)
+{
+    const POS_EPSILON_SQ: f32 = 1e-6;
+    const ROT_EPSILON: f32 = 1e-5;
+    // …deadband, inverse-affine re-expression, write-back — below…
+```
+
+For every unmarked *kinematic and dynamic* body — the guard is `!transform_driven_kinematic`, where `transform_driven_kinematic` means marker present **and** `RigidBody::Kinematic` — this is the stage-5 write-back as always. For a marked kinematic, the transform mirror is **skipped entirely**: while the [`TransformDriven`](bolt-bevy-Components) marker is held, the entity's local `Transform` is **user-authoritative** — the user is its only writer, and sync doesn't touch it.
+
+The bug that forced this was subtle. The per-tick drive's target for a parented marked body is `parent frame × local`, but the *old* sync mirrored the Jolt pose back into the local of every non-static body, marked ones included. For a parented kinematic holding a fixed world pose, that mirror-write re-derived the local from the Jolt pose each tick — storing, say, `local.x = −parent.x` — so the next tick's target came out as `parent.x + (−parent.x) = 0`: the status quo. The drive was **chasing its own tail**, preserving whatever world pose the body already held instead of tracking the parent's moving frame. The parented coverage test found it: the child never rose and never tracked. A capture-into-the-marker design (`TransformDriven` carrying a `target_local` copied at claim time) was tried first and rejected for a clean reason: every *genuine* edit re-captures from the current local — which sync had just laundered — so the poisoned input poisons the copy, and the failure returns.
+
+What landed instead is the **single-writer principle**: each component on the entity keeps exactly one writer. A marked body's local `Transform` is written by the user alone; sync writes everything else (other bodies' transforms, all mirrored velocities). Nothing is lost by the skip — the drive lands the body at `parent × local` every tick, so propagation still renders the truth — and the drive's target is the user's untouched intent by construction.
+
+The skip is **kinematic-gated**, and the gate closed a footgun the marker-only version had. Marker presence alone was a broken invariant: the drive refuses non-kinematics ([bolt-core's kinematic-only guard](bolt-core-World) — `move_kinematic` returns without an FFI call for statics, whose null motion-properties pointer would be a release-mode null dereference in Jolt, and for dynamics, whose motion gravity owns), so a hand-inserted marker on a **dynamic** body meant nothing would ever write the local — sync skipped mirroring it, and the ECS pose froze in place while gravity kept moving Jolt. "Manual insertion does nothing" was true for statics and badly false for dynamics. The condition is therefore `transform_driven.is_some() && *rigidbody == RigidBody::Kinematic` (the `&RigidBody` in the fetch [above](#6-stage-5-sync_transforms-results-flow-back-up) feeds it), restoring the invariant the marker was meant to provide: **marker present ⇒ the drive is actually driving** — and only kinematics get the user-authoritative local. The comment also makes the skip's fidelity honest in a way the earlier text wasn't: the drive lands the body at `parent × local` *within a sub-step* — the target is computed from the parent's pre-step pose, so a fast parent shows one sub-step of lag (`v·dt`) — and propagation renders from that same frame, so the ECS view is exact.
+
 ### The write-back with a deadband
 
 ```rust
@@ -358,7 +584,7 @@ const POS_EPSILON_SQ: f32 = 1e-6;
 const ROT_EPSILON: f32 = 1e-5;
 ```
 
-For root entities (no parent), Jolt's world-space position goes straight into `Transform`, but only if it differs by more than the epsilon:
+Inside the [guard above](#the-transform-mirror-guard-one-writer-per-component) — so for every body the guard let through — the write-back works like this. For root entities (no parent), Jolt's world-space position goes straight into `Transform`, but only if it differs by more than the epsilon:
 
 ```rust
 if transform.translation.distance_squared(world_pos) > POS_EPSILON_SQ
@@ -409,6 +635,9 @@ Note what the decomposition reads — `let (_, local_rotation, local_translation
 ### Velocity write-back: `bypass_change_detection`
 
 ```rust
+// Velocity mirroring runs for marked kinematics too (it cannot
+// launder intent — it writes the velocity components, not the
+// Transform): the stop test reads the drive's decay through it.
 if active && (lin_vel.is_some() || ang_vel.is_some()) {
     if let Some((jolt_lin_vel, jolt_ang_vel)) =
         physics_world.get_linear_and_angular_velocity(body.0)
@@ -427,7 +656,7 @@ if active && (lin_vel.is_some() || ang_vel.is_some()) {
 }
 ```
 
-After the simulation, the ECS velocity components are overwritten with what the engine actually produced, so your gameplay code reading `LinearVelocity` sees ground truth (a box that hit the floor reports zero, not the launch velocity). The `active &&` prefix is the [gate from above](#the-is_active-gate-asleep-means-no-velocity-mirroring) doing its second job: a sleeping body has no Jolt-side velocity to mirror — its components were already zeroed — so the getter isn't even called. Both components are filled from one combined getter — core's [`get_linear_and_angular_velocity`](bolt-core-World), which reads both values under a single body-lock acquisition instead of two — guarded by the `lin_vel.is_some() || ang_vel.is_some()` check so bodies with neither component skip the FFI call entirely. The crucial detail is `bypass_change_detection()`:
+After the simulation, the ECS velocity components are overwritten with what the engine actually produced, so your gameplay code reading `LinearVelocity` sees ground truth (a box that hit the floor reports zero, not the launch velocity). Note this block sits *outside* the [transform-mirror guard](#the-transform-mirror-guard-one-writer-per-component) — deliberately: velocity mirroring runs for marked kinematics too, because it cannot launder intent. It writes the velocity components, never the `Transform`, so the drive's target stays pure user input — and the drive's own decay ("stopped editing" ⇒ `target ≡ current` ⇒ velocity → 0) is observable to gameplay code precisely through this mirror. The `active &&` prefix is the [gate from above](#the-is_active-gate-asleep-means-no-velocity-mirroring) doing its second job: a sleeping body has no Jolt-side velocity to mirror — its components were already zeroed — so the getter isn't even called. Both components are filled from one combined getter — core's [`get_linear_and_angular_velocity`](bolt-core-World), which reads both values under a single body-lock acquisition instead of two — guarded by the `lin_vel.is_some() || ang_vel.is_some()` check so bodies with neither component skip the FFI call entirely. The crucial detail is `bypass_change_detection()`:
 
 > `bypass_change_detection()` mutates the component *without* updating its change tick. From Bevy's perspective, nobody touched it.
 
@@ -468,18 +697,18 @@ The other two make the `RigidBody`/`Collider` components the *source of truth*:
 ```rust
 pub fn remove_jolt_body_on_rigidbody_removal(event: On<Remove<RigidBody>>, mut commands: Commands) {
     if let Ok(mut entity) = commands.get_entity(event.entity) {
-        entity.try_remove::<(JoltBody, StaticMarker)>();
+        entity.try_remove::<(JoltBody, StaticMarker, TransformDriven)>();
     }
 }
 
 pub fn remove_jolt_body_on_collider_removal(event: On<Remove<Collider>>, mut commands: Commands) {
     if let Ok(mut entity) = commands.get_entity(event.entity) {
-        entity.try_remove::<(JoltBody, StaticMarker)>();
+        entity.try_remove::<(JoltBody, StaticMarker, TransformDriven)>();
     }
 }
 ```
 
-Removing either component removes `JoltBody` (and cleans up any lingering `StaticMarker` so subsequent type transitions do not inherit stale sync filters), which fires the first observer, which destroys the body in Jolt. A chain of three tiny reactions replaces what would otherwise be three polling systems; and because observers run within command flushes, a despawned entity's physics body is gone before the next `FixedUpdate`, with no window where a destroyed-entity handle could be used.
+Removing either component removes `JoltBody` (and cleans up any lingering `StaticMarker` so subsequent type transitions do not inherit stale sync filters, plus any lingering [`TransformDriven`](bolt-bevy-Components) — the ownership marker joins both removal tuples so it can never outlive the body it named, leaving a body-less entity that the [drive](#move_transform_driven_kinematics-the-per-tick-drive) and the mirror skip would each misread), which fires the first observer, which destroys the body in Jolt. A chain of three tiny reactions replaces what would otherwise be three polling systems; and because observers run within command flushes, a despawned entity's physics body is gone before the next `FixedUpdate`, with no window where a destroyed-entity handle could be used.
 
 Both `remove_*` observers use `try_remove` rather than plain `remove` — same semantics, minus one failure mode. They fire *mid-despawn*: the entity still exists while the observer runs, but the removals they queue apply only after `despawn()` has finished and the entity is gone — and Bevy 0.20's `EntityCommands::remove` warns when its command lands on an entity that no longer exists. Plain `remove` here meant two spurious warnings on *every* physics despawn ([#6](https://github.com/ItsPouria/bolt/issues/6)); `try_remove` is silent, and the [`despawn_quiet` suite](Testing-Strategy) pins the zero-warnings contract with log capture. (The spawn path deliberately keeps plain `remove` — there, a warning signals a real bug.)
 
