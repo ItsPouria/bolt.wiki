@@ -180,9 +180,12 @@ The velocity-continuous respawn has its own end-to-end test: [`test_collider_mut
 
 ```rust
 // Flush spawn commands immediately so JoltBody is queryable in the same tick
-ApplyDeferred
-    .after(crate::systems::PhysicsSet::Spawn)
-    .before(crate::systems::PhysicsSet::ApplyVelocities),
+app.add_systems(
+    FixedUpdate,
+    ApplyDeferred
+        .after(crate::systems::PhysicsSet::Spawn)
+        .before(crate::systems::PhysicsSet::ApplyVelocities),
+);
 ```
 
 Without that barrier, stage 2 (`apply_velocities`, which queries `&JoltBody`) wouldn't see the new components until Bevy's next automatic sync point; a brand-new kinematic platform's initial velocity would silently vanish for a tick.
@@ -439,6 +442,8 @@ Every marked kinematic gets a `move_kinematic` toward the ECS-derived pose, ever
 
 Riders are the acceptance proof: the Tier 3 [`rider test`](Testing-Strategy) scripts a 1.5 m/s platform through raw `Transform` writes and asserts an unparented dynamic crate is carried by friction alone — the one carry teleport semantics could never produce.
 
+Notably absent from this stage: any way to apply a force, torque, or impulse. Core's [push family](bolt-core-World) exists — `add_force`/`add_torque`/`add_impulse` — but bolt-bevy does not expose it yet: no force components, no applying system; the ECS face is the remaining work on [#1](https://github.com/ItsPouria/bolt/issues/1). Until it lands, user intent reaches a dynamic body only as velocity writes (above), gravity (stage 3), and teleports.
+
 ---
 
 ## 4. Stage 3: `apply_gravity`
@@ -575,7 +580,7 @@ The bug that forced this was subtle. The per-tick drive's target for a parented 
 
 What landed instead is the **single-writer principle**: each component on the entity keeps exactly one writer. A marked body's local `Transform` is written by the user alone; sync writes everything else (other bodies' transforms, all mirrored velocities). Nothing is lost by the skip — the drive lands the body at `parent × local` every tick, so propagation still renders the truth — and the drive's target is the user's untouched intent by construction.
 
-The skip is **kinematic-gated**, and the gate closed a footgun the marker-only version had. Marker presence alone was a broken invariant: the drive refuses non-kinematics ([bolt-core's kinematic-only guard](bolt-core-World) — `move_kinematic` returns without an FFI call for statics, whose null motion-properties pointer would be a release-mode null dereference in Jolt, and for dynamics, whose motion gravity owns), so a hand-inserted marker on a **dynamic** body meant nothing would ever write the local — sync skipped mirroring it, and the ECS pose froze in place while gravity kept moving Jolt. "Manual insertion does nothing" was true for statics and badly false for dynamics. The condition is therefore `transform_driven.is_some() && *rigidbody == RigidBody::Kinematic` (the `&RigidBody` in the fetch [above](#6-stage-5-sync_transforms-results-flow-back-up) feeds it), restoring the invariant the marker was meant to provide: **marker present ⇒ the drive is actually driving** — and only kinematics get the user-authoritative local. The comment also makes the skip's fidelity honest in a way the earlier text wasn't: the drive lands the body at `parent × local` *within a sub-step* — the target is computed from the parent's pre-step pose, so a fast parent shows one sub-step of lag (`v·dt`) — and propagation renders from that same frame, so the ECS view is exact.
+The skip is **kinematic-gated**, and the gate closed a footgun the marker-only version had. Marker presence alone was a broken invariant: the drive refuses non-kinematics ([bolt-core's kinematic-only guard](bolt-core-World) — `move_kinematic` returns without an FFI call for statics, whose null motion-properties pointer would be a release-mode null dereference in Jolt, and for dynamics, whose motion gravity and applied forces own), so a hand-inserted marker on a **dynamic** body meant nothing would ever write the local — sync skipped mirroring it, and the ECS pose froze in place while gravity kept moving Jolt. "Manual insertion does nothing" was true for statics and badly false for dynamics. The condition is therefore `transform_driven.is_some() && *rigidbody == RigidBody::Kinematic` (the `&RigidBody` in the fetch [above](#6-stage-5-sync_transforms-results-flow-back-up) feeds it), restoring the invariant the marker was meant to provide: **marker present ⇒ the drive is actually driving** — and only kinematics get the user-authoritative local. The comment also makes the skip's fidelity honest in a way the earlier text wasn't: the drive lands the body at `parent × local` *within a sub-step* — the target is computed from the parent's pre-step pose, so a fast parent shows one sub-step of lag (`v·dt`) — and propagation renders from that same frame, so the ECS view is exact.
 
 ### The write-back with a deadband
 

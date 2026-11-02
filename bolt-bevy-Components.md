@@ -73,10 +73,20 @@ commands.spawn((
 #[derive(Component, Clone, Debug, PartialEq, Reflect)]
 #[reflect(Component)]
 pub enum Collider {
-    Box { half_extents: Vec3 },
-    Sphere { radius: f32 },
-    Capsule { half_height: f32, radius: f32 },
-    Cylinder { half_height: f32, radius: f32 },
+    Box {
+        half_extents: Vec3,
+    },
+    Sphere {
+        radius: f32,
+    },
+    Capsule {
+        half_height: f32,
+        radius: f32,
+    },
+    Cylinder {
+        half_height: f32,
+        radius: f32,
+    },
 }
 ```
 
@@ -186,7 +196,7 @@ pub struct AngularVelocity(pub Vec3);
 
 Newtype wrappers around `Vec3` with public inner fields: `.0` works, and `Deref`/`DerefMut` let you write `velocity.y = 2.0` directly (the [kinematic elevator example](https://github.com/ItsPouria/bolt/blob/master/bolt-examples/src/bin/kinematic_elevator.rs) leans on this). Units: meters/second linear, radians/second angular.
 
-The doc comment promise is the whole [change-detection contract](bolt-bevy-Systems): *modify the component → the `apply_velocities` system notices (via `Changed<LinearVelocity>`) → writes it into Jolt before the next step*. This is how you drive kinematic bodies and apply impulses: they're just component writes.
+The doc comment promise is the whole [change-detection contract](bolt-bevy-Systems): *modify the component → the `apply_velocities` system notices (via `Changed<LinearVelocity>`) → writes it into Jolt before the next step*. This is how you drive kinematic bodies and deliver instant velocity changes: they're just component writes. (Core's [push family](bolt-core-World) — `add_force`/`add_impulse` — is the *contributing*-a-change counterpart; bolt-bevy does not wire it into components yet, pending [#1](https://github.com/ItsPouria/bolt/issues/1).)
 
 One nuance: `sync_transforms` writes velocities *back* into these components every tick using `bypass_change_detection()`; otherwise, physics-produced velocity changes would look like user edits and echo back into the engine. That asymmetry (user writes propagate down, engine writes don't bounce up) is explained with the code in [Systems](bolt-bevy-Systems).
 

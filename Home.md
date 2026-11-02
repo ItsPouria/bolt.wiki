@@ -9,7 +9,7 @@ These pages assume you know Rust syntax but not physics engines. Jargon is defin
 - [Architecture](Architecture): the two-crate boundary, translate-and-delegate, the mirror-type vocabulary, and the decisions behind them
 
 ### bolt-core: the engine-agnostic Jolt runtime
-- [The Physics World (`world.rs`)](bolt-core-World): `PhysicsWorld`, `WorldConfig`, `BodySpawn`, opaque `BodyHandle`, the slot table, and teardown ordering
+- [The Physics World (`world.rs`)](bolt-core-World): `PhysicsWorld`, `WorldConfig`, `BodySpawn`, opaque `BodyHandle`, the slot table, the movement and push (force/torque/impulse) families, and teardown ordering
 - [Shapes & Layers](bolt-core-Shapes-and-Layers): the shape factory, shape ownership, object vs. broadphase layers, and the one-time Jolt bootstrap
 
 ### bolt-bevy: the Bevy integration
@@ -18,7 +18,7 @@ These pages assume you know Rust syntax but not physics engines. Jargon is defin
 - [Systems & the FixedUpdate Pipeline](bolt-bevy-Systems): the `PhysicsSet` pipeline, change detection, and lifecycle observers
 
 ### Physics & Practice
-- [Physics Concepts](Physics-Concepts): gravity, motion types, velocities, damping, CCD, active vs. sleeping bodies, determinism
+- [Physics Concepts](Physics-Concepts): gravity, motion types, velocities, damping, applied forces and impulses, CCD, active vs. sleeping bodies, determinism
 - [Testing Strategy](Testing-Strategy): the three test tiers, handle forging vs. contract tests, the headless benchmark, and the AddressSanitizer net underneath
 - [CI Pipeline](CI-Pipeline): every job in `ci.yml` — the bug class each guards against, and the workflow-level hardening (`--locked`, least privilege, cancellation)
 - [Debugging & Performance: A WSL Case Study](Debugging-Performance-WSL): when "slow physics" is actually software rendering

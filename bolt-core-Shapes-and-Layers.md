@@ -24,10 +24,20 @@ Point 1 is the important design choice: Jolt is a C++ library that **asserts** (
 ```rust
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShapeSpec {
-    Box { half_extents: Vec3 },
-    Sphere { radius: f32 },
-    Capsule { half_height: f32, radius: f32 },
-    Cylinder { half_height: f32, radius: f32 },
+    Box {
+        half_extents: Vec3,
+    },
+    Sphere {
+        radius: f32,
+    },
+    Capsule {
+        half_height: f32,
+        radius: f32,
+    },
+    Cylinder {
+        half_height: f32,
+        radius: f32,
+    },
 }
 ```
 
@@ -46,8 +56,14 @@ pub(crate) fn create(&self) -> Option<*mut JPC_Shape> {
     match self {
         ShapeSpec::Box { half_extents } => create_box_shape(*half_extents),
         ShapeSpec::Sphere { radius } => create_sphere_shape(*radius),
-        ShapeSpec::Capsule { half_height, radius } => create_capsule_shape(*half_height, *radius),
-        ShapeSpec::Cylinder { half_height, radius } => create_cylinder_shape(*half_height, *radius),
+        ShapeSpec::Capsule {
+            half_height,
+            radius,
+        } => create_capsule_shape(*half_height, *radius),
+        ShapeSpec::Cylinder {
+            half_height,
+            radius,
+        } => create_cylinder_shape(*half_height, *radius),
     }
 }
 ```
@@ -71,6 +87,11 @@ pub(crate) fn create_box_shape(half_extents: Vec3) -> Option<*mut JPC_Shape> {
             z: half_extents.z,
             _w: 0.0,
         },
+        // Clamped down so thin boxes (< 0.05 m) pass Jolt's convex-radius
+        // check. The clamp is intentionally inclusive: a 0.03 m half-extent
+        // yields a convex radius of exactly 0.03 m. The thin-shape tests
+        // below pin this boundary (radius == smallest dimension) as accepted
+        // behavior.
         ConvexRadius: DEFAULT_CONVEX_RADIUS.min(min_extent),
         ..Default::default()
     };
@@ -170,7 +191,9 @@ pub const NUM_BROAD_PHASE_LAYERS: u32 = 2;
 
 ```rust
 impl BroadPhaseLayerInterface for SimpleBroadPhaseLayer {
-    fn get_num_broad_phase_layers(&self) -> u32 { NUM_BROAD_PHASE_LAYERS }
+    fn get_num_broad_phase_layers(&self) -> u32 {
+        NUM_BROAD_PHASE_LAYERS
+    }
 
     fn get_broad_phase_layer(&self, layer: ObjectLayer) -> BroadPhaseLayer {
         if layer == OBJECT_LAYER_STATIC {

@@ -2,6 +2,10 @@
 
 Every piece of jargon used in this wiki, alphabetically. Each entry answers three questions: *what is it*, *why is it here*, and *what breaks without it*. Where a fuller treatment exists, the entry links to it.
 
+### Accumulator
+
+The per-body slot where [`add_force`/`add_torque`](bolt-core-World) contributions pile up until the next [`step`](bolt-core-World) consumes and clears them (Jolt resets it per body in the last collision substep). Calls within one tick sum; nothing survives a step — which is why a sustained push re-issues every fixed tick. See [applied pushes](Physics-Concepts). *What breaks without the clear:* a one-time thrust would accelerate a body forever.
+
 ### Active body
 
 A body currently being simulated (awake). See [Sleeping body](#sleeping-body). Bolt exposes it as [`is_active`](bolt-core-World). What breaks without the concept: you'd run expensive per-body logic on the thousands of bodies that are actually motionless.
@@ -10,6 +14,10 @@ A body currently being simulated (awake). See [Sleeping body](#sleeping-body). B
 
 A memory-error detector built into the compiler toolchain — a compiler flag, not a crate. Instrumented builds check every memory access and report heap-use-after-free, double-free, and buffer overflows at the exact line they happen, with allocated-by/freed-by stack traces. Bolt's CI runs `bolt-core`'s suite under ASan with *both sides of the FFI boundary instrumented* (Rust via `RUSTFLAGS`, Jolt's C++ via `CFLAGS`/`CXXFLAGS`), because Rust's guarantees stop at the [FFI](#ffi-foreign-function-interface) and none of the [test tiers](Testing-Strategy) can see silent C++ heap corruption. See [Testing Strategy](Testing-Strategy) and [CI Pipeline](CI-Pipeline). *What breaks without it:* a double-destroy of a Jolt body corrupts the C++ heap with no panic and no error — the crash surfaces elsewhere, later, or never.
 
+### Anti-corruption layer
+
+A translation boundary that stops a foreign system's concepts from leaking into your domain. Bolt-bevy is one: Jolt's C++ types stop at [`bolt-core`](Architecture)'s boundary, and Bevy code never sees a `rolt` type. *What breaks without it:* Jolt's API shape would dictate Bolt's user-facing API, and every upstream Jolt change would ripple into user code.
+
 ### [`ApplyDeferred`](bolt-bevy-Systems)
 
 Bevy's built-in system that forces all queued `Commands` (component inserts, spawns…) to be applied at that exact point in a schedule. *Why it's here:* Bolt places it right after the Spawn stage so `JoltBody` is visible to the same tick's later systems. *What breaks without it:* a newly spawned or respawned entity's initial velocity would be silently skipped for one tick.
@@ -17,10 +25,6 @@ Bevy's built-in system that forces all queued `Commands` (component inserts, spa
 ### Archetype
 
 Bevy's internal storage grouping: all entities with the same *set* of component types live together in one archetype. *Why you care:* query filters like `Without<StaticMarker>` exclude entire archetypes from iteration rather than testing entities one by one; this is why the [StaticMarker](bolt-bevy-Components) filter costs approximately nothing.
-
-### Anti-corruption layer
-
-A translation boundary that stops a foreign system's concepts from leaking into your domain. Bolt-bevy is one: Jolt's C++ types stop at [`bolt-core`](Architecture)'s boundary, and Bevy code never sees a `rolt` type. *What breaks without it:* Jolt's API shape would dictate Bolt's user-facing API, and every upstream Jolt change would ripple into user code.
 
 ### Black-box test
 
@@ -34,6 +38,10 @@ Bolt's unforgeable address to a physics body: a newtype with a private field wra
 
 The cheap, coarse pass of a physics step that answers "which pairs of bodies *might* be touching?" using bounding volumes in a spatial tree. See [Physics Concepts](Physics-Concepts). *What breaks without it:* N²/2 exact shape tests per step, ~50 million at 10,000 bodies.
 
+### `bypass_change_detection()`
+
+The Mut/DerefMut method that writes a component *without* marking it changed. Bolt uses it when `sync_transforms` writes physics-produced velocities back into `LinearVelocity`/`AngularVelocity` ([why it's load-bearing](bolt-bevy-Systems)). *What breaks without it:* physics output would look like user edits and echo back into the engine, and every moving body would appear "changed" every tick, defeating change detection entirely.
+
 ### CCD (Continuous Collision Detection)
 
 A body motion quality that sweeps the body's entire movement through a step (instead of testing discrete positions), catching fast objects that would otherwise *tunnel* through thin walls between frames. Opt-in via the [`ContinuousCollision`](bolt-bevy-Components) marker. See [Physics Concepts](Physics-Concepts).
@@ -41,10 +49,6 @@ A body motion quality that sweeps the body's entire movement through a step (ins
 ### Change detection
 
 Bevy's per-component/per-resource bookkeeping of "was this modified since the last time this system ran," queried with `Changed<T>` filters and `Res::is_changed()`. *Why it's here:* it's how Bolt distinguishes user edits from physics output (see the [pipeline](bolt-bevy-Systems)). *What breaks without it:* Bolt would either re-upload every body every tick or overwrite user edits with physics state.
-
-### bypass_change_detection()
-
-The Mut/DerefMut method that writes a component *without* marking it changed. Bolt uses it when `sync_transforms` writes physics-produced velocities back into `LinearVelocity`/`AngularVelocity` ([why it's load-bearing](bolt-bevy-Systems)). *What breaks without it:* physics output would look like user edits and echo back into the engine, and every moving body would appear "changed" every tick, defeating change detection entirely.
 
 ### Collision step / substep
 
@@ -70,17 +74,13 @@ An array indexed directly by ID with no hashing or gaps bookkeeping: slot `i` is
 
 The Bevy attribute that makes a type storable in the ECS world, reachable from systems as `Res<T>`/`ResMut<T>`. Bolt's `PhysicsWorld` and `Gravity` are resources ([why](bolt-bevy-Wrapper-and-Plugin)). *What breaks without it:* there would be nowhere global to *put* the simulation; systems couldn't share it.
 
-### `#[reflect(Component)]` / reflection
+### ECS (Entity Component System)
 
-Registers a type with Bevy's runtime type-metadata system so tools (scene serialization, editors) can inspect and reconstruct it by name without compile-time knowledge. The attribute annotates the type; `app.register_type::<…>()` in the [plugin](bolt-bevy-Wrapper-and-Plugin) activates it. *What breaks without it:* saving a scene would silently drop the entity's physics.
+Bevy's architecture: *entities* are IDs, *components* are plain data attached to them, *systems* are functions that run over queries of components. Bolt's data model is entirely ECS components ([Components](bolt-bevy-Components)).
 
 ### Escape hatch
 
 A deliberate, documented hole in an abstraction — a *historical* term in Bolt's docs: both hatches (bolt-bevy's `physics_system()` passthrough and bolt-core's getter of the same name) were removed for soundness ([issue #3](https://github.com/ItsPouria/bolt/issues/3)); raw Jolt access let safe code skip [handle validation](bolt-core-World). Unwrapped capabilities now arrive as validated `PhysicsWorld` methods instead — `user_data` was the first, `ray_cast` the second.
-
-### ECS (Entity Component System)
-
-Bevy's architecture: *entities* are IDs, *components* are plain data attached to them, *systems* are functions that run over queries of components. Bolt's data model is entirely ECS components ([Components](bolt-bevy-Components)).
 
 ### FFI (Foreign Function Interface)
 
@@ -89,6 +89,10 @@ The boundary where Rust calls into another language: here, C++ (Jolt) via the `j
 ### Fixed timestep / `FixedUpdate`
 
 Running physics at a constant `delta_time` (Bevy's `FixedUpdate` schedule, 64 Hz default), regardless of frame rate. Slow frames run *more* steps (up to a catch-up limit) instead of longer ones. See [Physics Concepts](Physics-Concepts). *What breaks without it:* variable dt makes the integrator unstable: stacked bodies explode on frame drops.
+
+### Force, torque, impulse (the push family)
+
+The three ways to shove a *dynamic* body without hand-setting its velocity: `add_force` (a continuous push, in newtons), `add_torque` (a continuous spin, in newton-meters — its world-space vector is the spin axis, right-hand rule), `add_impulse` (an instant `Δv = impulse / mass` at the center of mass, in newton-seconds). Force and torque live one step in the [accumulator](#accumulator); impulse changes velocity the moment it lands and needs no re-issue. All three wake sleeping bodies, and Jolt itself ignores all three for static and kinematic bodies. Core-level only — the ECS face is pending [#1](https://github.com/ItsPouria/bolt/issues/1). See [applied pushes](Physics-Concepts) and [the push family](bolt-core-World).
 
 ### FromWorld
 
@@ -146,6 +150,10 @@ A component with no data whose presence/absence is the signal (e.g. [`StaticMark
 
 One of the paired types across the crate boundary (`RigidBody`↔`BodyType`, `Collider`↔`ShapeSpec`, `PhysicsConfig`↔`WorldConfig`): same *shape*, different types, converted at the boundary. See [Architecture](Architecture). *Why not shared types:* reflection would drag `bevy_reflect` into `bolt-core`, breaking zero-Bevy-dependency ([decision 6](Architecture)).
 
+### Movement family
+
+The four doors for moving a body on purpose: **teleport** ([`set_position_and_rotation`](bolt-core-World), any body), **velocity** (the `set_*_velocity` setters, any body), **displacement** ([`move_kinematic`](bolt-core-World), kinematics only), and **push** (the [force family](#force-torque-impulse-the-push-family), dynamics only) — one door per way of thinking about motion. The first three are wired into Bevy systems; the push is core-only until [#1](https://github.com/ItsPouria/bolt/issues/1).
+
 ### Narrowphase
 
 The precise, expensive pass that computes exact contact points between shape pairs shortlisted by the [broadphase](#broadphase). See [Physics Concepts](Physics-Concepts).
@@ -182,6 +190,10 @@ A query cast into the world as a ray — an origin plus a direction segment — 
 
 Jolt shapes are C++ objects with a reference count: creation grants one reference, adding to a body grants another, and each owner must `Release`. Bolt's factory returns the single reference it holds; `spawn_body` releases it after Jolt takes its own ([ownership contract](bolt-core-Shapes-and-Layers)). *What breaks without it:* leaks on every spawn, or premature frees.
 
+### `#[reflect(Component)]` / reflection
+
+Registers a type with Bevy's runtime type-metadata system so tools (scene serialization, editors) can inspect and reconstruct it by name without compile-time knowledge. The attribute annotates the type; `app.register_type::<…>()` in the [plugin](bolt-bevy-Wrapper-and-Plugin) activates it. *What breaks without it:* saving a scene would silently drop the entity's physics.
+
 ### Required components (`#[require(…)]`)
 
 Bevy's mechanism for auto-inserting companion components: adding `RigidBody` automatically adds `Transform`, `LinearVelocity`, `AngularVelocity`, `LinearDamping`, `AngularDamping`. See [Components](bolt-bevy-Components).
@@ -196,7 +208,7 @@ Rust's auto traits marking a type as movable between threads (`Send`) / shareabl
 
 ### Sleeping body
 
-A body whose velocity has stayed low long enough that Jolt stops simulating it (it still collides; awake bodies wake it on contact). See [Physics Concepts](Physics-Concepts).
+A body whose velocity has stayed low long enough that Jolt stops simulating it (it still collides; awake bodies wake it on contact, and applied [pushes](Physics-Concepts) wake it too — all three members of the force family). See [Physics Concepts](Physics-Concepts).
 
 ### Slot table
 

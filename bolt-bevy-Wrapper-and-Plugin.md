@@ -45,7 +45,7 @@ Putting it in `WorldConfig` would bake a per-tick policy into a startup-time str
 
 ### `spawn_body`: the one method that translates
 
-Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `move_kinematic`, `get_transform`, `get_linear_and_angular_velocity`, `get/set_linear_velocity`, `get/set_angular_velocity`, `user_data`, `ray_cast`, `destroy_body`; each just calls `self.0.same_method(...)`). Only `spawn_body` does real work, because it's the only place Bevy data exists:
+Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `move_kinematic`, `get_transform`, `get_linear_and_angular_velocity`, `get/set_linear_velocity`, `get/set_angular_velocity`, `user_data`, `ray_cast`, `destroy_body`; each just calls `self.0.same_method(...)`). One gap, deliberate for now: core's push family — `add_force`/`add_torque`/`add_impulse` — has **no wrapper delegates yet**; exposing it through this resource and the ECS is the remaining work on [#1](https://github.com/ItsPouria/bolt/issues/1). Only `spawn_body` does real work, because it's the only place Bevy data exists:
 
 ```rust
 pub fn spawn_body(&mut self, request: BodySpawnRequest<'_>) -> Option<BodyHandle>
