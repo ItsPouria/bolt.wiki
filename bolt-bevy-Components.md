@@ -186,7 +186,8 @@ This component is inserted by the [spawn system](bolt-bevy-Systems) once the ent
 #[reflect(Component)]
 pub struct LinearVelocity(pub Vec3);
 
-/// The angular velocity of a rigid body in radians per second around the local X, Y, and Z axes.
+/// The angular velocity of a rigid body in radians per second, in
+/// world space — the vector's direction is the body's spin axis.
 ///
 /// Modifying this component will update the body's angular velocity in the physics engine.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Default, Deref, DerefMut, Reflect)]
@@ -194,9 +195,9 @@ pub struct LinearVelocity(pub Vec3);
 pub struct AngularVelocity(pub Vec3);
 ```
 
-Newtype wrappers around `Vec3` with public inner fields: `.0` works, and `Deref`/`DerefMut` let you write `velocity.y = 2.0` directly (the [kinematic elevator example](https://github.com/ItsPouria/bolt/blob/master/bolt-examples/src/bin/kinematic_elevator.rs) leans on this). Units: meters/second linear, radians/second angular.
+Newtype wrappers around `Vec3` with public inner fields: `.0` works, and `Deref`/`DerefMut` let you write `velocity.y = 2.0` directly (the [kinematic elevator example](https://github.com/ItsPouria/bolt/blob/master/bolt-examples/src/bin/kinematic_elevator.rs) leans on this). Units: meters/second linear, radians/second angular — and angular is **world-space**: the vector's direction is the spin axis, its magnitude the spin rate (an earlier revision of the doc comment said "around the local X, Y, and Z axes"; the correction landed in the source itself — angular quantities are world-space).
 
-The doc comment promise is the whole [change-detection contract](bolt-bevy-Systems): *modify the component → the `apply_velocities` system notices (via `Changed<LinearVelocity>`) → writes it into Jolt before the next step*. This is how you drive kinematic bodies and deliver instant velocity changes: they're just component writes. (Core's [push family](bolt-core-World) — `add_force`/`add_torque`/`add_impulse` — is the *contributing*-a-change counterpart; the [wrapper resource delegates](bolt-bevy-Wrapper-and-Plugin) all three, but no component carries a push yet — the component-driven ECS face is pending [#1](https://github.com/ItsPouria/bolt/issues/1).)
+The doc comment promise is the whole [change-detection contract](bolt-bevy-Systems): *modify the component → the `apply_velocities` system notices (via `Changed<LinearVelocity>`) → writes it into Jolt before the next step*. This is how you drive kinematic bodies and deliver instant velocity changes: they're just component writes. (Core's [push family](bolt-core-World) — `add_force`/`add_torque`/`add_impulse` — is the *contributing*-a-change counterpart; the [wrapper resource delegates](bolt-bevy-Wrapper-and-Plugin) all three, and the same family's component face lives [two sections down](#6-externalforce--externaltorque--externalimpulse-pushing-as-components) — `ExternalForce`-class components applied by the pipeline's [ApplyForces stage](bolt-bevy-Systems).)
 
 One nuance: `sync_transforms` writes velocities *back* into these components every tick using `bypass_change_detection()`; otherwise, physics-produced velocity changes would look like user edits and echo back into the engine. That asymmetry (user writes propagate down, engine writes don't bounce up) is explained with the code in [Systems](bolt-bevy-Systems).
 
@@ -231,13 +232,74 @@ impl Default for LinearDamping {
 
 `AngularDamping` is the rotational twin: same `f32` newtype, same exponential law (`ω(t) = ω₀·e^(−d·t)`), same default, same rules.
 
-These follow the [velocity-component pattern](#4-linearvelocity--angularvelocity-user-facing-motion-control) — newtype, public `.0`, `Deref`/`DerefMut`, reflected — **but not its behavior**. The velocity components are a live write-back channel (`apply_velocities` reads them every tick); the damping components are **read exactly once, at spawn**, alongside [CCD](#7-continuouscollision-the-ccd-opt-in) and the collider's scale. Setting `LinearDamping(0.0)` on an entity whose body already exists does nothing: the value is consumed when the [`BodySpawn`](bolt-core-World) is assembled and Jolt has no runtime damping API at Bolt's pinned `joltc-sys` revision (the ask is filed upstream as [SecondHalfGames/JoltC#28](https://github.com/SecondHalfGames/JoltC/issues/28), still open; until it lands and Bolt bumps the pin, read-at-spawn is the whole story). To change a body's damping today, respawn it.
+These follow the [velocity-component pattern](#4-linearvelocity--angularvelocity-user-facing-motion-control) — newtype, public `.0`, `Deref`/`DerefMut`, reflected — **but not its behavior**. The velocity components are a live write-back channel (`apply_velocities` reads them every tick); the damping components are **read exactly once, at spawn**, alongside [CCD](#10-continuouscollision-the-ccd-opt-in) and the collider's scale. Setting `LinearDamping(0.0)` on an entity whose body already exists does nothing: the value is consumed when the [`BodySpawn`](bolt-core-World) is assembled and Jolt has no runtime damping API at Bolt's pinned `joltc-sys` revision (the ask is filed upstream as [SecondHalfGames/JoltC#28](https://github.com/SecondHalfGames/JoltC/issues/28), still open; until it lands and Bolt bumps the pin, read-at-spawn is the whole story). To change a body's damping today, respawn it.
 
 The other sharp edge is the **explicit `Default`**: it returns `0.05`, Jolt's own default, rather than the derived `0.0` — because `#[require]` fills in missing components via `Default`, a derived impl would silently un-damp every existing scene. That's also why the [spawn system](bolt-bevy-Systems) falls back to `0.05` if the component is somehow absent. The physics itself — decay law, units (1/s), when `0.0` is the right call — is in [Physics Concepts](Physics-Concepts); the world-side validation (finite and non-negative, rejected with `None` at spawn) is on the [world page](bolt-core-World).
 
 ---
 
-## 6. `StaticMarker`: the sync filter
+## 6. `ExternalForce` / `ExternalTorque` / `ExternalImpulse`: pushing as components
+
+The [push family](bolt-core-World)'s ECS face — landed on [#1](https://github.com/ItsPouria/bolt/issues/1), this is the component answer to "how does my gameplay system shove a dynamic body?" — three newtype wrappers following the [velocity-component template](#4-linearvelocity--angularvelocity-user-facing-motion-control) exactly:
+
+```rust
+/// A continuous linear force, in newtons, applied to the body every
+/// fixed tick while this component is present.
+///
+/// The vector is world-space, and presence is the re-issue: Jolt clears
+/// its force accumulator after every step, so a sustained push (thrust,
+/// wind, springs) is inserted once and left alone — no per-tick writes.
+/// Only meaningful on dynamic bodies (Jolt silently ignores forces on
+/// statics and kinematics); a non-zero push wakes a sleeping one.
+/// Applied through
+/// [`PhysicsWorld::add_force`](crate::world::PhysicsWorld::add_force).
+#[derive(Component, Debug, Clone, Copy, PartialEq, Default, Deref, DerefMut, Reflect)]
+#[reflect(Component)]
+pub struct ExternalForce(pub Vec3);
+
+/// A continuous torque, in newton-meters, applied to the body every
+/// fixed tick while this component is present.
+///
+/// The angular sibling of [`ExternalForce`]: a world-space vector whose
+/// direction is the spin axis (right-hand rule), the same
+/// presence-is-the-re-issue contract, and the same dynamics-only
+/// meaning (Jolt silently ignores torque on statics and kinematics).
+/// Applied through
+/// [`PhysicsWorld::add_torque`](crate::world::PhysicsWorld::add_torque).
+#[derive(Component, Debug, Clone, Copy, PartialEq, Default, Deref, DerefMut, Reflect)]
+#[reflect(Component)]
+pub struct ExternalTorque(pub Vec3);
+
+/// A one-shot impulse, in newton-seconds: an instant velocity kick
+/// (`Δv = impulse / mass`) applied at the next `ApplyForces` run,
+/// after which Bolt resets the component to `Vec3::ZERO`.
+///
+/// The reset is change-detection-safe (it never looks like a user
+/// write), so a fresh kick is always a fresh component write — insert,
+/// mutate, or write the same value again after a tick. Leaving it at
+/// zero does nothing. The vector is world-space and lands at the center
+/// of mass (a pure push, no spin). Only meaningful on dynamic bodies; a
+/// non-zero kick wakes a sleeping one. Applied through
+/// [`PhysicsWorld::add_impulse`](crate::world::PhysicsWorld::add_impulse).
+#[derive(Component, Debug, Clone, Copy, PartialEq, Default, Deref, DerefMut, Reflect)]
+#[reflect(Component)]
+pub struct ExternalImpulse(pub Vec3);
+```
+
+The template holds — public `.0`, `Deref`/`DerefMut`, `#[reflect(Component)]` with registration in the [plugin](bolt-bevy-Wrapper-and-Plugin) — with one instructive difference from the damping twins: **`Default` is derived here**, giving `Vec3::ZERO`, and that's *correct* in a way it wouldn't be for damping. Zero is genuinely the right default for a push: a component that does nothing until you write it. Damping needed an explicit `0.05` because Jolt's own default is nonzero and a derived zero would have silently un-damped every scene ([§5](#5-lineardamping--angulardamping-spawn-time-motion-tuning)); the push family has no such hidden inheritance to preserve. Units: **newtons** (force), **newton-meters** (torque), **newton-seconds** (impulse); all three vectors are **world-space** — torque's direction is the spin axis, right-hand rule.
+
+The split to internalize is the same continuous-versus-one-shot the [physics page](Physics-Concepts) teaches, now expressed as component lifecycles:
+
+- **`ExternalForce` / `ExternalTorque`: presence is the re-issue.** Jolt clears its per-body accumulator after every step, so what keeps a push alive is simply the component continuing to exist — insert it once and leave it alone, and the [ApplyForces stage](bolt-bevy-Systems) re-issues it into Jolt every fixed tick, unconditionally (deliberately *not* through a `Changed` filter — [why](bolt-bevy-Systems)). Removing the component removes the push.
+- **`ExternalImpulse`: one-shot with a reset.** The kick (an instant `Δv = impulse / mass`, landing at the center of mass — a pure push, no spin) fires once per component write, after which Bolt resets the component to `Vec3::ZERO` through `bypass_change_detection()`. The bypass is what keeps "a fresh kick is a fresh component write" true: the reset never masquerades as a user edit, so writing the same value again fires again ([the system's mechanics](bolt-bevy-Systems)).
+
+Two qualifiers both flavors share. **Dynamics-only:** the applying systems skip statics and kinematics ECS-side, and Jolt would silently ignore them anyway — aiming a push component at a platform is a no-op, not an error. **Wake, with an asterisk:** a *non-zero* value wakes a sleeping body — but so does a *zero* one (Jolt's activation default fires before it looks at the value), which is exactly why the systems skip zero vectors before calling: a calm wind must not pin its holder awake forever.
+
+None of the three appears in `RigidBody`'s `#[require]` list, and that is a decision, not an omission. The required components ([Transform](Coordinate-Systems-and-Hierarchies), the velocity pair, the damping pair) are state *every* body needs a slot for — the sync and spawn machinery reads them unconditionally. A push is opt-in gameplay intent: the overwhelming majority of entities never push anything, and auto-inserting a push component into every archetype would be dead weight with no default behavior to justify it. You add one when a specific system has a push to deliver.
+
+---
+
+## 9. `StaticMarker`: the sync filter
 
 ```rust
 /// A marker component used to efficiently filter out static bodies from transform synchronization.
@@ -250,7 +312,7 @@ A **marker component**: it carries no data and exists purely to be matched on. I
 
 ---
 
-## 7. `ContinuousCollision`: the CCD opt-in
+## 10. `ContinuousCollision`: the CCD opt-in
 
 ```rust
 /// Enables Continuous Collision Detection (CCD) for a dynamic rigid body.
@@ -268,7 +330,7 @@ Note it's consumed **at every (re)spawn, but only there** (`Or<(Changed<RigidBod
 
 ---
 
-## 8. `TransformDriven`: the kinematic ownership marker
+## 11. `TransformDriven`: the kinematic ownership marker
 
 ```rust
 /// Marks a kinematic body as driven by user `Transform` edits.
@@ -307,6 +369,9 @@ The newest marker, and — since the user-authoritative-local fix — reflected 
 | `AngularVelocity` | optional (auto-inserted) | rad/s; write any time — synced to Jolt via change detection |
 | `LinearDamping` | optional (auto-inserted) | 1/s; set **before spawn** — read once, later changes ignored until respawn |
 | `AngularDamping` | optional (auto-inserted) | 1/s; same read-at-spawn lifecycle, for spin decay |
+| `ExternalForce` | optional | N; continuous push, world-space — **presence is the re-issue** (applied every fixed tick while the non-zero component is held); dynamics only; a non-zero value wakes sleepers |
+| `ExternalTorque` | optional | N·m; same presence-is-the-re-issue contract for spin (world-space vector = spin axis); dynamics only |
+| `ExternalImpulse` | optional | N·s; one-shot kick (Δv = J/m at the center of mass) — fires once per write, Bolt resets it to zero; a fresh write fires again; dynamics only |
 | `ContinuousCollision` | optional | Enable CCD at spawn |
 | `TransformDriven` | ❌ Bolt manages it | Kinematic `Transform`-edit ownership: claimed on your edit, stripped when you write a velocity, the body respawns, or its `RigidBody`/`Collider` is removed — while held on a kinematic, your local `Transform` is user-authoritative (sync skips mirroring into it) and the per-tick `move_kinematic` path drives the body |
 | `JoltBody` | ❌ Bolt inserts it | The entity ↔ handle link; read `.handle()` |

@@ -102,7 +102,7 @@ pub fn spawn_physics_bodies(
             Option<&AngularVelocity>,
             Option<&LinearDamping>,
             Option<&AngularDamping>,
-            Option<&crate::components::ContinuousCollision>,
+            Option<&ContinuousCollision>,
         ),
         Or<(Changed<RigidBody>, Changed<Collider>)>,
     >,

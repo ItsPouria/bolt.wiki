@@ -13,9 +13,9 @@ These pages assume you know Rust syntax but not physics engines. Jargon is defin
 - [Shapes & Layers](bolt-core-Shapes-and-Layers): the shape factory, shape ownership, object vs. broadphase layers, and the one-time Jolt bootstrap
 
 ### bolt-bevy: the Bevy integration
-- [Components](bolt-bevy-Components): `RigidBody`, `Collider` (and its scale-baking policy), `JoltBody`, velocity and damping components
+- [Components](bolt-bevy-Components): `RigidBody`, `Collider` (and its scale-baking policy), `JoltBody`, velocity, damping, and push components (`ExternalForce`/`ExternalTorque`/`ExternalImpulse`)
 - [Wrapper & Plugin](bolt-bevy-Wrapper-and-Plugin): the `PhysicsWorld` resource and its delegates (including the push family), `PhysicsConfig` → `WorldConfig`, schedule wiring, gravity
-- [Systems & the FixedUpdate Pipeline](bolt-bevy-Systems): the `PhysicsSet` pipeline, change detection, and lifecycle observers
+- [Systems & the FixedUpdate Pipeline](bolt-bevy-Systems): the six-stage `PhysicsSet` pipeline — including the ApplyForces stage that applies the push components — change detection, and lifecycle observers
 
 ### Physics & Practice
 - [Physics Concepts](Physics-Concepts): gravity, motion types, velocities, damping, applied forces and impulses, CCD, active vs. sleeping bodies, determinism

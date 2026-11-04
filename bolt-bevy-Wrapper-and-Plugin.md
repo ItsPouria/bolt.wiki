@@ -45,7 +45,7 @@ Putting it in `WorldConfig` would bake a per-tick policy into a startup-time str
 
 ### `spawn_body`: the one method that translates
 
-Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `move_kinematic`, `get_transform`, `get_linear_and_angular_velocity`, `get/set_linear_velocity`, `get/set_angular_velocity`, `add_force`/`add_torque`/`add_impulse`, `user_data`, `ray_cast`, `destroy_body`; each just calls `self.0.same_method(...)`). The push family's three delegates are the newest members — the [resource-level door](#the-push-family-delegates-add_force-add_torque-add_impulse) is open, while the component-driven ECS face (force components, an applying system) remains the work tracked on [#1](https://github.com/ItsPouria/bolt/issues/1). Only `spawn_body` does real work, because it's the only place Bevy data exists:
+Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `move_kinematic`, `get_transform`, `get_linear_and_angular_velocity`, `get/set_linear_velocity`, `get/set_angular_velocity`, `add_force`/`add_torque`/`add_impulse`, `user_data`, `ray_cast`, `destroy_body`; each just calls `self.0.same_method(...)`). The push family's three delegates are the wrapper's newest members — and since the component face landed on [#1](https://github.com/ItsPouria/bolt/issues/1), they are also the exact methods the [ApplyForces stage's](bolt-bevy-Systems) two systems call: components are the recommended door ([Components](bolt-bevy-Components)), these delegates the raw handle-level alternative ([below](#the-push-family-delegates-add_force-add_torque-add_impulse)). Only `spawn_body` does real work, because it's the only place Bevy data exists:
 
 ```rust
 pub fn spawn_body(&mut self, request: BodySpawnRequest<'_>) -> Option<BodyHandle>
@@ -105,7 +105,7 @@ With the push family, the boundary shows its simplest face: these three are **pu
 
 One deliberate non-decision worth pausing on: **`add_force` takes no `delta_time`**. Time enters a physics API only when the caller's time is an ingredient of its math — [`move_kinematic`](bolt-core-World) converts a displacement into a velocity, so it needs the interval; a force is not integrated at call time, it *accumulates*, and the step integrates it with the step's own `delta_time`. A `dt` parameter would invite callers to feed the frame's variable delta into a fixed-step simulation.
 
-This is a handle-level door: if you hold a [`JoltBody`](bolt-bevy-Components) handle and `ResMut<PhysicsWorld>`, your system can push bodies today — but no components, no change detection, and no [pipeline stage](bolt-bevy-Systems) are involved. That component-driven face is exactly what [#1](https://github.com/ItsPouria/bolt/issues/1) has left to build.
+This is a handle-level door: if you hold a [`JoltBody`](bolt-bevy-Components) handle and `ResMut<PhysicsWorld>`, your system can push bodies directly — no components, no change detection, and no [pipeline stage](bolt-bevy-Systems) involved. The component-driven face this section's early drafts pointed at as future work has since landed on [#1](https://github.com/ItsPouria/bolt/issues/1): the three [push components](bolt-bevy-Components) and the two [ApplyForces systems](bolt-bevy-Systems) that apply them (through these very delegates). What the issue still has open is its acceptance tail — the `jumping_box` example, the marquee sleep-first integration test, and the changelog entry — not the mechanism.
 
 ### `FromWorld`: construction with a config
 
@@ -182,12 +182,12 @@ The `if` matters: if *you* inserted a `PhysicsConfig` before adding the plugin (
 // or a user-inserted one); later changes flow through `apply_gravity`.
 app.init_resource::<Gravity>();
 app.init_resource::<PhysicsWorld>();
-app.init_resource::<crate::systems::LastPhysicsSyncTick>();
+app.init_resource::<LastPhysicsSyncTick>();
 ```
 
 `init_resource` constructs via `FromWorld`, which is why `Gravity` is initialized *before* `PhysicsWorld`: `PhysicsWorld`'s [`FromWorld`](#fromworld-construction-with-a-config) impl applies the gravity resource it finds at construction, and that lookup only succeeds if `Gravity` already exists — whether it's the plugin's default (−9.81 on Y) or one you inserted before adding the plugin (a supported pattern; yours wins, same as with `PhysicsConfig`). The third line initializes `LastPhysicsSyncTick`, the bookkeeping resource `sync_transforms` stamps and `apply_user_transforms` reads to tell engine transform writes from user teleports ([how it works](bolt-bevy-Systems)).
 
-**3. Register reflected types**: `RigidBody`, `Collider`, `LinearVelocity`, `AngularVelocity`, `LinearDamping`, `AngularDamping`, `StaticMarker`, `ContinuousCollision`, `TransformDriven`, `PhysicsConfig`, `Gravity`. This is the runtime half of the `#[reflect(Component)]` / `#[reflect(Resource)]` attributes on those types ([why reflection matters](bolt-bevy-Components)) — `TransformDriven` gained its `Reflect` derive and registration when it took on the user-authoritative-local contract, matching its sibling markers ([the marker](bolt-bevy-Components)). The only component omitted is `JoltBody`, which wraps an opaque runtime handle (`BodyHandle`) created at spawn rather than serialized scene data.
+**3. Register reflected types**: `RigidBody`, `Collider`, `LinearVelocity`, `AngularVelocity`, `LinearDamping`, `AngularDamping`, `ExternalForce`, `ExternalTorque`, `ExternalImpulse`, `StaticMarker`, `ContinuousCollision`, `TransformDriven`, `PhysicsConfig`, `Gravity`. This is the runtime half of the `#[reflect(Component)]` / `#[reflect(Resource)]` attributes on those types ([why reflection matters](bolt-bevy-Components)) — `TransformDriven` gained its `Reflect` derive and registration when it took on the user-authoritative-local contract, matching its sibling markers ([the marker](bolt-bevy-Components)), and the three push components joined the registration list when the [#1](https://github.com/ItsPouria/bolt/issues/1) component face landed. The only component omitted is `JoltBody`, which wraps an opaque runtime handle (`BodyHandle`) created at spawn rather than serialized scene data.
 
 **4. Chain the pipeline.**
 
@@ -195,17 +195,18 @@ app.init_resource::<crate::systems::LastPhysicsSyncTick>();
 app.configure_sets(
     FixedUpdate,
     (
-        crate::systems::PhysicsSet::Spawn,
-        crate::systems::PhysicsSet::ApplyVelocities,
-        crate::systems::PhysicsSet::ApplyGravity,
-        crate::systems::PhysicsSet::Step,
-        crate::systems::PhysicsSet::SyncTransforms,
+        PhysicsSet::Spawn,
+        PhysicsSet::ApplyVelocities,
+        PhysicsSet::ApplyGravity,
+        PhysicsSet::ApplyForces,
+        PhysicsSet::Step,
+        PhysicsSet::SyncTransforms,
     )
         .chain(),
 );
 ```
 
-`.chain()` puts the five [`PhysicsSet`](bolt-bevy-Systems) stages in strict order inside Bevy's `FixedUpdate` schedule, the fixed-timestep schedule that runs 0..N times per frame depending on elapsed time (see [Physics Concepts](Physics-Concepts) for why physics must run on a fixed clock). The full pipeline with its systems is diagrammed in [Systems](bolt-bevy-Systems).
+`.chain()` puts the six [`PhysicsSet`](bolt-bevy-Systems) stages in strict order inside Bevy's `FixedUpdate` schedule, the fixed-timestep schedule that runs 0..N times per frame depending on elapsed time (see [Physics Concepts](Physics-Concepts) for why physics must run on a fixed clock). The full pipeline with its systems is diagrammed in [Systems](bolt-bevy-Systems).
 
 **5. Schedule the systems and observers.**
 
@@ -214,8 +215,8 @@ app.configure_sets(
 app.add_systems(
     FixedUpdate,
     ApplyDeferred
-        .after(crate::systems::PhysicsSet::Spawn)
-        .before(crate::systems::PhysicsSet::ApplyVelocities),
+        .after(PhysicsSet::Spawn)
+        .before(PhysicsSet::ApplyVelocities),
 );
 ```
 
@@ -224,25 +225,34 @@ app.add_systems(
 Then the systems slot into their sets (full treatment in [Systems](bolt-bevy-Systems)):
 
 ```rust
-spawn_physics_bodies.in_set(crate::systems::PhysicsSet::Spawn),
-apply_velocities.in_set(crate::systems::PhysicsSet::ApplyVelocities),
-crate::systems::apply_user_transforms
-    .in_set(crate::systems::PhysicsSet::ApplyVelocities)
+spawn_physics_bodies.in_set(PhysicsSet::Spawn),
+apply_velocities.in_set(PhysicsSet::ApplyVelocities),
+apply_user_transforms
+    .in_set(PhysicsSet::ApplyVelocities)
     .after(apply_velocities),
-crate::systems::move_transform_driven_kinematics
-    .in_set(crate::systems::PhysicsSet::ApplyVelocities)
-    .after(crate::systems::apply_user_transforms),
-apply_gravity.in_set(crate::systems::PhysicsSet::ApplyGravity),
-step_physics.in_set(crate::systems::PhysicsSet::Step),
-sync_transforms.in_set(crate::systems::PhysicsSet::SyncTransforms),
+move_transform_driven_kinematics
+    .in_set(PhysicsSet::ApplyVelocities)
+    .after(apply_user_transforms),
+apply_gravity.in_set(PhysicsSet::ApplyGravity),
+apply_external_forces.in_set(PhysicsSet::ApplyForces),
+// Ordered explicitly: the two systems share ResMut<PhysicsWorld>
+// (commutative in effect — one accumulates, the other kicks —
+// but Bevy would otherwise flag the pair as ambiguously
+// ordered, invisibly under MinimalPlugins and fatally for
+// apps that escalate ambiguity_detection to Error).
+apply_external_impulses
+    .in_set(PhysicsSet::ApplyForces)
+    .after(apply_external_forces),
+step_physics.in_set(PhysicsSet::Step),
+sync_transforms.in_set(PhysicsSet::SyncTransforms),
 ```
 
 and three lifecycle observers close it out:
 
 ```rust
-app.add_observer(crate::systems::cleanup_despawned_physics_bodies);
-app.add_observer(crate::systems::remove_jolt_body_on_rigidbody_removal);
-app.add_observer(crate::systems::remove_jolt_body_on_collider_removal);
+app.add_observer(cleanup_despawned_physics_bodies);
+app.add_observer(remove_jolt_body_on_rigidbody_removal);
+app.add_observer(remove_jolt_body_on_collider_removal);
 ```
 
 ---
