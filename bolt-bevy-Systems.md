@@ -442,7 +442,7 @@ Every marked kinematic gets a `move_kinematic` toward the ECS-derived pose, ever
 
 Riders are the acceptance proof: the Tier 3 [`rider test`](Testing-Strategy) scripts a 1.5 m/s platform through raw `Transform` writes and asserts an unparented dynamic crate is carried by friction alone — the one carry teleport semantics could never produce.
 
-Notably absent from this stage: any way to apply a force, torque, or impulse. Core's [push family](bolt-core-World) exists — `add_force`/`add_torque`/`add_impulse` — but bolt-bevy does not expose it yet: no force components, no applying system; the ECS face is the remaining work on [#1](https://github.com/ItsPouria/bolt/issues/1). Until it lands, user intent reaches a dynamic body only as velocity writes (above), gravity (stage 3), and teleports.
+Notably absent from this stage: any way to apply a force, torque, or impulse. Core's [push family](bolt-core-World) exists and the [wrapper resource delegates](bolt-bevy-Wrapper-and-Plugin) all three calls — but no component carries a push, and no system in this pipeline applies one: a push is a direct `ResMut<PhysicsWorld>` method call from your own code, not pipeline vocabulary. The component-driven ECS face (force components, an applying set between here and [`Step`](#1-physicsset-the-pipeline-skeleton)) is the remaining work on [#1](https://github.com/ItsPouria/bolt/issues/1). Until it lands, user intent reaches a dynamic body through this pipeline as velocity writes (above), gravity (stage 3), and teleports — plus the wrapper's handle-level delegates for code that holds the resource directly.
 
 ---
 
