@@ -608,7 +608,7 @@ All three wake a sleeping body — by two different mechanisms, and the differen
 
 And the refusal story differs from [`move_kinematic`](#move_kinematic-displacement-driven-kinematic-motion) in the happiest way: **no motion-type guard is needed**. `MoveKinematic` must be preceded by an engine query because Jolt's own implementation would dereference a static's null motion-properties pointer; the force family has no such trap, because Jolt's `BodyInterface` gates every entry point on `body.IsDynamic()` before touching motion properties — a force handed to a static or kinematic is a silent no-op *inside Jolt itself*. The wrapper therefore asks the engine nothing: it applies only the house input guards (stale handle, non-finite vector, no FFI call), and the finiteness guard is load-bearing for the simulation, not just the call — a NaN that reached the accumulator would poison every subsequent step, which the [refusal-sweep test](Testing-Strategy) checks by stepping after feeding `NaN`/`±inf` and asserting the velocity stayed finite *and* zero.
 
-One scope note: the push family is a bolt-core API only. bolt-bevy exposes none of it yet — no force components, no applying system — that ECS wiring is the remaining work on [#1](https://github.com/ItsPouria/bolt/issues/1).
+One scope note: the push family is complete at the [bolt-core](bolt-core-World) level, and [bolt-bevy's wrapper](bolt-bevy-Wrapper-and-Plugin) now delegates all three calls — Bevy code holding the `PhysicsWorld` resource and a body's handle can push dynamics today. What does not exist yet is the component face on the Bevy side — no force components, no applying system — which remains the work tracked on [#1](https://github.com/ItsPouria/bolt/issues/1).
 
 ### `destroy_body`
 

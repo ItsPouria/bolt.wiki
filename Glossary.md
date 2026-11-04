@@ -92,7 +92,7 @@ Running physics at a constant `delta_time` (Bevy's `FixedUpdate` schedule, 64 Hz
 
 ### Force, torque, impulse (the push family)
 
-The three ways to shove a *dynamic* body without hand-setting its velocity: `add_force` (a continuous push, in newtons), `add_torque` (a continuous spin, in newton-meters — its world-space vector is the spin axis, right-hand rule), `add_impulse` (an instant `Δv = impulse / mass` at the center of mass, in newton-seconds). Force and torque live one step in the [accumulator](#accumulator); impulse changes velocity the moment it lands and needs no re-issue. All three wake sleeping bodies, and Jolt itself ignores all three for static and kinematic bodies. Core-level only — the ECS face is pending [#1](https://github.com/ItsPouria/bolt/issues/1). See [applied pushes](Physics-Concepts) and [the push family](bolt-core-World).
+The three ways to shove a *dynamic* body without hand-setting its velocity: `add_force` (a continuous push, in newtons), `add_torque` (a continuous spin, in newton-meters — its world-space vector is the spin axis, right-hand rule), `add_impulse` (an instant `Δv = impulse / mass` at the center of mass, in newton-seconds). Force and torque live one step in the [accumulator](#accumulator); impulse changes velocity the moment it lands and needs no re-issue. All three wake sleeping bodies, and Jolt itself ignores all three for static and kinematic bodies. The API is live at [bolt-core](bolt-core-World) and delegated by [bolt-bevy's wrapper resource](bolt-bevy-Wrapper-and-Plugin); the component-driven ECS face is pending [#1](https://github.com/ItsPouria/bolt/issues/1). See [applied pushes](Physics-Concepts) and [the push family](bolt-core-World).
 
 ### FromWorld
 
@@ -152,7 +152,7 @@ One of the paired types across the crate boundary (`RigidBody`↔`BodyType`, `Co
 
 ### Movement family
 
-The four doors for moving a body on purpose: **teleport** ([`set_position_and_rotation`](bolt-core-World), any body), **velocity** (the `set_*_velocity` setters, any body), **displacement** ([`move_kinematic`](bolt-core-World), kinematics only), and **push** (the [force family](#force-torque-impulse-the-push-family), dynamics only) — one door per way of thinking about motion. The first three are wired into Bevy systems; the push is core-only until [#1](https://github.com/ItsPouria/bolt/issues/1).
+The four doors for moving a body on purpose: **teleport** ([`set_position_and_rotation`](bolt-core-World), any body), **velocity** (the `set_*_velocity` setters, any body), **displacement** ([`move_kinematic`](bolt-core-World), kinematics only), and **push** (the [force family](#force-torque-impulse-the-push-family), dynamics only) — one door per way of thinking about motion. The first three are wired into Bevy systems; the push is callable from Bevy through the [wrapper resource](bolt-bevy-Wrapper-and-Plugin) (handle-level — no components, no system), with the component-driven ECS face as [#1](https://github.com/ItsPouria/bolt/issues/1)'s remaining work.
 
 ### Narrowphase
 

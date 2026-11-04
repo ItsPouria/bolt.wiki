@@ -14,7 +14,7 @@ These pages assume you know Rust syntax but not physics engines. Jargon is defin
 
 ### bolt-bevy: the Bevy integration
 - [Components](bolt-bevy-Components): `RigidBody`, `Collider` (and its scale-baking policy), `JoltBody`, velocity and damping components
-- [Wrapper & Plugin](bolt-bevy-Wrapper-and-Plugin): the `PhysicsWorld` resource, `PhysicsConfig` → `WorldConfig`, schedule wiring, gravity
+- [Wrapper & Plugin](bolt-bevy-Wrapper-and-Plugin): the `PhysicsWorld` resource and its delegates (including the push family), `PhysicsConfig` → `WorldConfig`, schedule wiring, gravity
 - [Systems & the FixedUpdate Pipeline](bolt-bevy-Systems): the `PhysicsSet` pipeline, change detection, and lifecycle observers
 
 ### Physics & Practice

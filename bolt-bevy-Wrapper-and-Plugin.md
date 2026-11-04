@@ -45,7 +45,7 @@ Putting it in `WorldConfig` would bake a per-tick policy into a startup-time str
 
 ### `spawn_body`: the one method that translates
 
-Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `move_kinematic`, `get_transform`, `get_linear_and_angular_velocity`, `get/set_linear_velocity`, `get/set_angular_velocity`, `user_data`, `ray_cast`, `destroy_body`; each just calls `self.0.same_method(...)`). One gap, deliberate for now: core's push family — `add_force`/`add_torque`/`add_impulse` — has **no wrapper delegates yet**; exposing it through this resource and the ECS is the remaining work on [#1](https://github.com/ItsPouria/bolt/issues/1). Only `spawn_body` does real work, because it's the only place Bevy data exists:
+Every method on the wrapper delegates 1:1 to core (`step`, `set_gravity`, `is_active`, `set_position_and_rotation`, `move_kinematic`, `get_transform`, `get_linear_and_angular_velocity`, `get/set_linear_velocity`, `get/set_angular_velocity`, `add_force`/`add_torque`/`add_impulse`, `user_data`, `ray_cast`, `destroy_body`; each just calls `self.0.same_method(...)`). The push family's three delegates are the newest members — the [resource-level door](#the-push-family-delegates-add_force-add_torque-add_impulse) is open, while the component-driven ECS face (force components, an applying system) remains the work tracked on [#1](https://github.com/ItsPouria/bolt/issues/1). Only `spawn_body` does real work, because it's the only place Bevy data exists:
 
 ```rust
 pub fn spawn_body(&mut self, request: BodySpawnRequest<'_>) -> Option<BodyHandle>
@@ -73,6 +73,39 @@ pub struct BodySpawnRequest<'a> {
 It's a *borrowed* conversion vessel: `collider` and `rigidbody` are references into the entity's own components, so the [spawn system](bolt-bevy-Systems) builds one cheaply per entity without cloning anything. The named `position`/`rotation` fields replaced an anonymous `(Vec3, Quat)` tuple that had mechanically survived the collapse — a swap-proof of exactly the kind [decision 4](Architecture) exists to prevent. Damping rides along as plain `f32`s (the components are deref'd by the caller; see [Components](bolt-bevy-Components)). `BodySpawnRequest` is exported from the [prelude](https://github.com/ItsPouria/bolt/blob/master/bolt-bevy/src/prelude.rs) beside `PhysicsWorld`, since it's now part of the wrapper's public signature.
 
 Inside: `RigidBody` → `BodyType` via match, `collider.to_spec(scale)` bakes the geometry, `entity.to_bits()` becomes the `user_data` payload (so anything Jolt reports back can be mapped to an entity), and the assembled [`BodySpawn`](bolt-core-World) is handed to core. On failure it logs a `bevy::log::error!` with the entity and returns `None`: core reports failure silently as `None` (invalid collider dimensions, non-finite/negative [damping](bolt-core-World), world at capacity), and the Bevy layer is where logging policy lives. This is the pattern's second application: core got [`BodySpawn`](bolt-core-World), and now the wrapper got its own request type — same rule, no positional argument lists on either side of the boundary.
+
+### The push-family delegates: `add_force`, `add_torque`, `add_impulse`
+
+```rust
+/// Applies a one-shot impulse, in newton-seconds, to a dynamic body's
+/// center of mass — velocity changes immediately (`Δv = impulse / mass`),
+/// with nothing to re-issue; see [`CorePhysicsWorld::add_impulse`] for
+/// the full contract.
+pub fn add_impulse(&mut self, handle: BodyHandle, impulse: Vec3) {
+    self.0.add_impulse(handle, impulse);
+}
+
+/// Adds a continuous linear force, in newtons, to a dynamic body's
+/// accumulator — consumed and cleared by the next [`step`](Self::step);
+/// see [`CorePhysicsWorld::add_force`] for the full contract.
+pub fn add_force(&mut self, handle: BodyHandle, force: Vec3) {
+    self.0.add_force(handle, force);
+}
+
+/// Adds a continuous torque, in newton-meters, to a dynamic body's
+/// accumulator — same per-step contract as [`add_force`](Self::add_force);
+/// the world-space vector's direction is the spin axis. See
+/// [`CorePhysicsWorld::add_torque`] for the full contract.
+pub fn add_torque(&mut self, handle: BodyHandle, torque: Vec3) {
+    self.0.add_torque(handle, torque);
+}
+```
+
+With the push family, the boundary shows its simplest face: these three are **pure delegation** — no guards, no `unsafe`, and nothing to translate (both crates' `Vec3` is the same glam type since Bevy 0.20 unified glam at 0.33, which is why the vectors pass straight through). Core owns the entire contract — stale-handle and non-finite-input refusal, wake-on-push, Jolt's own silence on non-dynamics — and [the world page](bolt-core-World) narrates it in full; these wrappers deliberately don't repeat it, because two copies of a contract drift. The doc comments carry the two facts a caller needs at this layer: the units (newtons, newton-meters, newton-seconds) and the one distinction that changes how you call them — force and torque sit in a per-body accumulator that the next [`step`](bolt-core-World) consumes and clears, so a sustained push re-issues every fixed tick, while an impulse changes velocity the moment it lands and is never re-issued ([the physics](Physics-Concepts)).
+
+One deliberate non-decision worth pausing on: **`add_force` takes no `delta_time`**. Time enters a physics API only when the caller's time is an ingredient of its math — [`move_kinematic`](bolt-core-World) converts a displacement into a velocity, so it needs the interval; a force is not integrated at call time, it *accumulates*, and the step integrates it with the step's own `delta_time`. A `dt` parameter would invite callers to feed the frame's variable delta into a fixed-step simulation.
+
+This is a handle-level door: if you hold a [`JoltBody`](bolt-bevy-Components) handle and `ResMut<PhysicsWorld>`, your system can push bodies today — but no components, no change detection, and no [pipeline stage](bolt-bevy-Systems) are involved. That component-driven face is exactly what [#1](https://github.com/ItsPouria/bolt/issues/1) has left to build.
 
 ### `FromWorld`: construction with a config
 
