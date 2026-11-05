@@ -185,7 +185,8 @@ pub fn spawn_physics_bodies(
             }
             None => {
                 warn!(
-                    "Failed to spawn physics body for entity {:?}; removing RigidBody and Collider",
+                    "Failed to spawn physics body for entity {:?}; removing RigidBody, \
+                     Collider, and ExternalImpulse (any ExternalForce/ExternalTorque is kept)",
                     entity
                 );
                 commands.entity(entity).remove::<(
@@ -194,6 +195,12 @@ pub fn spawn_physics_bodies(
                     JoltBody,
                     StaticMarker,
                     TransformDriven,
+                    // The impulse is dead data without a body (its change
+                    // was consumed or will be discarded at the door when a
+                    // retry succeeds) — strip it. ExternalForce/Torque are
+                    // LIVE user data that auto-resumes the moment a body
+                    // exists (presence is the re-issue): they stay.
+                    ExternalImpulse,
                 )>();
             }
         }

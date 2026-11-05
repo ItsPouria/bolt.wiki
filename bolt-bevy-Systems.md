@@ -160,7 +160,8 @@ match body_id {
     }
     None => {
         warn!(
-            "Failed to spawn physics body for entity {:?}; removing RigidBody and Collider",
+            "Failed to spawn physics body for entity {:?}; removing RigidBody, \
+             Collider, and ExternalImpulse (any ExternalForce/ExternalTorque is kept)",
             entity
         );
         commands.entity(entity).remove::<(
@@ -169,6 +170,12 @@ match body_id {
             JoltBody,
             StaticMarker,
             TransformDriven,
+            // The impulse is dead data without a body (its change
+            // was consumed or will be discarded at the door when a
+            // retry succeeds) — strip it. ExternalForce/Torque are
+            // LIVE user data that auto-resumes the moment a body
+            // exists (presence is the re-issue): they stay.
+            ExternalImpulse,
         )>();
     }
 }
@@ -178,7 +185,7 @@ The `Some` arm is success: the new `JoltBody` is inserted (the entity↔body lin
 
 The first `None` arm is a **failed respawn** (invalid damping, invalid collider dims, non-finite/unnormalized pose or velocity, world at capacity — whatever made the wrapper's `spawn_body` return `None` for an entity that already had a body). Nothing is torn down: the last-known-good `JoltBody` keeps simulating, a `warn!` records the rejection, and because the offending `RigidBody`/`Collider` component is still there unmodified, fixing it later fires `Changed` again and the respawn is retried. [`test_failed_respawn_keeps_previous_body_simulating`](Testing-Strategy) pins exactly this: mutate a `Collider` to negative extents, assert the original handle survives and keeps falling, then fix the collider and assert a fresh handle appears.
 
-The bare `None` arm is a **failed fresh spawn**. Keeping a `RigidBody`/`Collider` pair with no body behind it would be confusing at best, so the physics components (`RigidBody`, `Collider`, `JoltBody`, `StaticMarker`) are stripped — `TransformDriven` too, so an ownership marker cannot outlive the body it named — with a `warn!` logging the failure. Removing them also resets the lifecycle: if user code re-adds the components later, `Changed` fires again and the spawn is deliberately retried. There's a unit test (`test_spawn_physics_bodies_failure`) pinning that a negative-extents entity ends up with no `JoltBody`.
+The bare `None` arm is a **failed fresh spawn**. Keeping a `RigidBody`/`Collider` pair with no body behind it would be confusing at best, so the physics components (`RigidBody`, `Collider`, `JoltBody`, `StaticMarker`) are stripped — `TransformDriven` too, so an ownership marker cannot outlive the body it named, and `ExternalImpulse` with them: the kick is dead data without a body (its change was consumed, or will be discarded at the door when a retry succeeds), while `ExternalForce`/`ExternalTorque` stay — live user data that auto-resumes the moment a body exists (presence is their re-issue). A `warn!` logs the failure. Removing them also resets the lifecycle: if user code re-adds the components later, `Changed` fires again and the spawn is deliberately retried. Two unit tests pin the arm: `test_spawn_physics_bodies_failure` (a negative-extents entity ends up with no `JoltBody`) and `test_failed_spawn_strips_push_components` (the dead impulse is stripped, the force pair survives).
 
 The velocity-continuous respawn has its own end-to-end test: [`test_collider_mutation_preserves_jolt_velocity_without_velocity_components`](Testing-Strategy) drops a body with *no* `LinearVelocity` component (Jolt is the only place its velocity lives), mutates the `Collider` mid-fall, and asserts the body keeps falling — a respawn that lost the Jolt-side velocity would freeze it in mid-air.
 
@@ -536,15 +543,43 @@ pub fn apply_external_forces(
 /// turning the one-shot into a machine gun; the bypass keeps "a fresh
 /// kick is a fresh component write" true.
 ///
+/// Unfireable impulses are discarded here, at the door — this system
+/// is the consumer of changes, so it alone can judge "can this still
+/// fire?": the `Or` filter also admits bodies whose `JoltBody` is
+/// fresh (spawn or respawn), and a non-zero impulse that is *not*
+/// changed by this system's own view had its tick consumed before the
+/// body existed (written while bodyless or non-dynamic, or bundled
+/// into a `FixedUpdate` command-spawn whose flush lands after this
+/// system's window). Such a value can never fire; it is zeroed with a
+/// warning — impulses are consumed or discarded, never carried — when
+/// the body is (or becomes) dynamic; a non-dynamic holder skips it,
+/// and the discard lands at the dynamic flip. A fresh write rides the
+/// ordinary path and fires, including same-frame world-level inserts
+/// and systems ordered before the `Spawn` stage.
+///
 /// Zero vectors and non-dynamic bodies are skipped without an FFI call
 /// (Jolt ignores impulses on statics and kinematics anyway, and a zero
 /// impulse would still wake a sleeping body for nothing).
+#[allow(clippy::type_complexity)]
 pub fn apply_external_impulses(
     mut physics_world: ResMut<PhysicsWorld>,
-    mut query: Query<(&JoltBody, &RigidBody, &mut ExternalImpulse), Changed<ExternalImpulse>>,
+    mut query: Query<
+        (&JoltBody, &RigidBody, &mut ExternalImpulse),
+        Or<(Changed<ExternalImpulse>, Changed<JoltBody>)>,
+    >,
 ) {
     for (body, rigidbody, mut impulse) in query.iter_mut() {
         if *rigidbody != RigidBody::Dynamic || **impulse == Vec3::ZERO {
+            continue;
+        }
+        if !impulse.is_changed() {
+            warn!(
+                "Discarded an unfireable ExternalImpulse for entity {:?} — its change was \
+                 consumed before the body existed; impulses are consumed or discarded, never \
+                 carried",
+                body
+            );
+            impulse.bypass_change_detection().0 = Vec3::ZERO;
             continue;
         }
         physics_world.add_impulse(body.0, **impulse);
@@ -561,7 +596,7 @@ pub fn apply_external_impulses(
 
 **Why the pair is explicitly ordered.** Both systems take `ResMut<PhysicsWorld>`, so without an ordering edge Bevy flags the pair as ambiguous. The effects commute — one accumulates, the other kicks — but the plugin still pins them with `apply_external_impulses.after(apply_external_forces)`, because the ambiguity warning is invisible under `MinimalPlugins` (no `LogPlugin` to print it) and fatal for apps that escalate `ambiguity_detection` to `Error`. The pin is RED-first: `test_fixed_update_schedule_has_no_ambiguous_pairs` installs the escalated setting *before* the first schedule build and panics on the unfixed tree ([Testing Strategy](Testing-Strategy) has the vacuous-pass traps the test had to dodge).
 
-One sharp edge, resolved by policy rather than mechanism: an `ExternalImpulse` written while its entity is bodyless or non-dynamic — or bundled into an unordered `FixedUpdate` command-spawn whose flush lands after this system's window — has its `Changed` tick consumed without firing. The value would sit non-zero and permanently unfireable while the *same value* written after a scene save/load (which rebuilds change ticks) would fire: dead in place, alive across serialization. The resolution is discard-at-the-door, and this system is the one that judges, because it is the consumer of changes: the `Or` filter also admits fresh bodies, and a non-zero impulse that is *not* changed by this system's own view can never fire — it is zeroed through the bypass with a warning. Impulses are consumed or discarded, never carried. Writes outside `FixedUpdate`, or from systems ordered before the `Spawn` stage, fire normally; a failed fresh spawn strips the dead impulse but keeps `ExternalForce`/`ExternalTorque` (live user data that auto-resumes when a body exists).
+One sharp edge, resolved by policy rather than mechanism: an `ExternalImpulse` written while its entity is bodyless or non-dynamic — or bundled into a `FixedUpdate` command-spawn whose flush lands after this system's window — has its `Changed` tick consumed without firing. The value would sit non-zero and permanently unfireable while the *same value* written after a scene save/load (which rebuilds change ticks) would fire: dead in place, alive across serialization. The resolution is discard-at-the-door, and this system is the one that judges, because it is the consumer of changes: the `Or` filter also admits fresh bodies, and a non-zero impulse that is *not* changed by this system's own view can never fire — it is zeroed through the bypass with a warning when the body comes into existence *as a dynamic body*; a non-dynamic holder skips it, and the discard lands at the dynamic flip (the body rebuild re-fires `Changed<JoltBody>`, giving the system its next look). Impulses are consumed or discarded, never carried. Writes outside `FixedUpdate` — same-frame world-level inserts included — or from systems ordered before the `Spawn` stage, fire normally; a failed fresh spawn strips the dead impulse but keeps `ExternalForce`/`ExternalTorque` (live user data that auto-resumes when a body exists). And the dead window itself is pinned deterministically: the bundle-spawn test orders its spawner `.after(PhysicsSet::Spawn).before(PhysicsSet::ApplyForces)`, so the flush lands inside the window by construction rather than executor-timing luck.
 
 ---
 
@@ -803,12 +838,14 @@ pub fn cleanup_despawned_physics_bodies(
 The other two make the `RigidBody`/`Collider` components the *source of truth*:
 
 ```rust
+/// Observer that removes the JoltBody when RigidBody is removed.
 pub fn remove_jolt_body_on_rigidbody_removal(event: On<Remove<RigidBody>>, mut commands: Commands) {
     if let Ok(mut entity) = commands.get_entity(event.entity) {
         entity.try_remove::<(JoltBody, StaticMarker, TransformDriven)>();
     }
 }
 
+/// Observer that removes the JoltBody when Collider is removed.
 pub fn remove_jolt_body_on_collider_removal(event: On<Remove<Collider>>, mut commands: Commands) {
     if let Ok(mut entity) = commands.get_entity(event.entity) {
         entity.try_remove::<(JoltBody, StaticMarker, TransformDriven)>();
