@@ -73,6 +73,7 @@ These tests are written the way a player would experience the engine: spawn enti
 | Test | Pins |
 |---|---|
 | `test_gravity_pulls_dynamic_bodies` | A dynamic box falls |
+| `test_impulse_wakes_resting_box_and_it_leaves_the_ground` | The push family's acceptance: a box verifiably **asleep** on a floor receives an upward `ExternalImpulse` and leaves the ground; the component reads zero after the firing tick (the sleep precondition is the wake-up proof's teeth) |
 | `test_fixed_timestep_prevents_micro_updates` | Physics runs in `FixedUpdate`: a 1 ms time advance moves nothing |
 | `test_despawn_cleans_up_physics_body` | Despawn in Bevy ⇒ body destroyed in Jolt (the "MEMORY LEAK!" assertion) |
 | `test_child_entity_spawns_at_world_coordinates` | A child at local (0,5,0) on a parent at (10,20,30) spawns at **(10,25,30)** |
